@@ -12,6 +12,29 @@ Zero dependencies, about 340 KB.
 
 Games and local-AI apps (LM Studio, llama-server) always come first. They, their launchers and every process they started are protected, and they are never moved to the iGPU.
 
+## The startup agent (opti-offloader.exe)
+
+A windowless background program that runs at every sign-in.
+
+- **First:** moves background GPU work to the iGPU.
+  - Restarts the `[igpu]` apps that are still on the discrete GPU.
+  - Gives every windowless background app that touches the discrete GPU the Windows "power saving GPU" preference, so it starts on the iGPU from then on.
+  - It never does this to apps that own a window (you use those), games, AI apps or anything in `[keep-gpu]`.
+- **Then, all the time:** only the foreground app runs at full power.
+  - Every other non-essential process is in efficiency mode: EcoQoS, below-normal priority and low memory priority, so Windows takes RAM from them first.
+  - Switching apps flips this instantly, through a foreground hook with no polling.
+  - Never touched: games and everything they started, AI apps and everything they started, Windows itself, real-time audio and capture apps, and apps that raised their own priority.
+- **On sign-out, `--stop` or a crash:** everything is put back (from `%LOCALAPPDATA%\Kill-Optimizer\agent-journal.txt`).
+- **Log:** `%LOCALAPPDATA%\Kill-Optimizer\agent.log`.
+
+```powershell
+opti-offloader --install     # copy to %LOCALAPPDATA%\Programs\Opti-Offloader, start at sign-in, start now
+opti-offloader --stop        # stop it (everything released)
+opti-offloader --uninstall   # stop it and remove it from sign-in
+```
+
+Measured cost: about 0.25 s of CPU in its first minute and 6.6 MB of private memory.
+
 ## Build
 
 Needs Windows 10 1803+ or 11 and the Rust stable toolchain (MSVC target).
@@ -21,7 +44,7 @@ cargo build --release
 cargo test --release
 ```
 
-The binary is `target\release\kill-optimizer.exe`. Put `config.txt` next to it, or run it from the project folder.
+The binaries are `target\release\kill-optimizer.exe` (the CLI) and `target\release\opti-offloader.exe` (the agent). Put `config.txt` next to them, or run them from the project folder. `opti-offloader --install` copies both binaries plus the config.
 
 ## Use
 

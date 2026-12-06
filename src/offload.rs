@@ -13,6 +13,10 @@ unsafe extern "system" {
         sec: *const u8, out: *mut isize, disp: *mut u32,
     ) -> i32;
     fn RegOpenKeyExW(key: isize, sub: *const u16, options: u32, sam: u32, out: *mut isize) -> i32;
+    fn RegEnumKeyExW(
+        key: isize, index: u32, name: *mut u16, name_len: *mut u32, reserved: *mut u32, class: *mut u16,
+        class_len: *mut u32, last_write: *mut i64,
+    ) -> i32;
     fn RegQueryValueExW(key: isize, name: *const u16, reserved: *mut u32, ty: *mut u32, data: *mut u8, len: *mut u32) -> i32;
     fn RegSetValueExW(key: isize, name: *const u16, reserved: u32, ty: u32, data: *const u8, len: u32) -> i32;
     fn RegDeleteValueW(key: isize, name: *const u16) -> i32;
@@ -126,6 +130,49 @@ pub fn in_call(exe: &str) -> bool {
     })
 }
 
+const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008;
+
+/// Lowercase exe file names of every desktop app Windows shows using the microphone or
+/// camera right now (in a call). One registry enumeration; no process handles.
+pub fn apps_in_call() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for dev in ["microphone", "webcam"] {
+        let sub = wide(&format!(
+            r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\{dev}\NonPackaged"
+        ));
+        let mut k = 0isize;
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS, &mut k) } != 0 {
+            continue;
+        }
+        let k = Key(k);
+        let mut name = [0u16; 512];
+        for i in 0.. {
+            let mut len = name.len() as u32;
+            let r = unsafe {
+                RegEnumKeyExW(k.0, i, name.as_mut_ptr(), &mut len, std::ptr::null_mut(), std::ptr::null_mut(),
+                    std::ptr::null_mut(), std::ptr::null_mut())
+            };
+            if r != 0 {
+                break;
+            }
+            let id = String::from_utf16_lossy(&name[..len as usize]);
+            let child = wide(&id);
+            let mut ck = 0isize;
+            if unsafe { RegOpenKeyExW(k.0, child.as_ptr(), 0, KEY_QUERY_VALUE, &mut ck) } != 0 {
+                continue;
+            }
+            let ck = Key(ck);
+            if matches!((qword(&ck, "LastUsedTimeStart"), qword(&ck, "LastUsedTimeStop")), (Some(st), Some(0)) if st != 0) {
+                let file = id.rsplit('#').next().unwrap_or(&id).to_ascii_lowercase();
+                if !out.contains(&file) {
+                    out.push(file);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn listed(cfg: &Config, path: &str) -> bool {
     let file = path.rsplit('\\').next().unwrap_or(path);
     let f: Vec<u16> = file.encode_utf16().collect();
@@ -171,14 +218,49 @@ pub fn packaged_ancestor(snap: &Snapshot) -> Option<String> {
     None
 }
 
+/// What `ensure` found or did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ensured {
+    /// The preference was missing and is now set.
+    Set,
+    /// It was already set to the power-saving GPU.
+    Already,
+    /// You chose something else for this app in Windows settings; left alone.
+    UserChoice,
+}
+
 /// Sets the iGPU preference for one exe unless the user already chose something for it.
-/// Returns whether the app will start on the power-saving GPU.
-pub fn ensure(path: &str) -> Result<bool, String> {
+pub fn ensure(path: &str) -> Result<Ensured, String> {
     let k = open()?;
     match get(&k, path) {
-        Some(d) => Ok(d.contains(PREF)),
-        None => set(&k, path).map(|_| true),
+        Some(d) if d.contains(PREF) => Ok(Ensured::Already),
+        Some(_) => Ok(Ensured::UserChoice),
+        None => set(&k, path).map(|_| Ensured::Set),
     }
+}
+
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// Starts `command` at every sign-in (HKCU Run, no admin needed). Empty `command` removes it.
+pub fn run_at_signin(name: &str, command: &str) -> Result<(), String> {
+    let sub = wide(RUN_KEY);
+    let mut k = 0isize;
+    let r = unsafe {
+        RegCreateKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, std::ptr::null(), 0, KEY_SET_VALUE, std::ptr::null(), &mut k,
+            std::ptr::null_mut())
+    };
+    if r != 0 {
+        return Err(format!("open the Run key: error {r}"));
+    }
+    let k = Key(k);
+    let n = wide(name);
+    if command.is_empty() {
+        let r = unsafe { RegDeleteValueW(k.0, n.as_ptr()) };
+        return if r == 0 || r == 2 { Ok(()) } else { Err(format!("remove {name} from the Run key: error {r}")) };
+    }
+    let v = wide(command);
+    let r = unsafe { RegSetValueExW(k.0, n.as_ptr(), 0, REG_SZ, v.as_ptr().cast(), (v.len() * 2) as u32) };
+    if r != 0 { Err(format!("write {name} to the Run key: error {r}")) } else { Ok(()) }
 }
 
 pub fn run(cfg: &Config, undo: bool) -> Result<(), String> {
@@ -193,14 +275,19 @@ pub fn run(cfg: &Config, undo: bool) -> Result<(), String> {
     }
     let k = open()?;
     if undo {
+        // also the preferences the agent discovered on its own (it lists them)
+        let found = crate::act::journal_path().with_file_name("agent-igpu.txt");
+        let discovered = std::fs::read_to_string(&found).unwrap_or_default();
+        let by_agent = |name: &str| discovered.lines().any(|l| l.trim().eq_ignore_ascii_case(name));
         let mut n = 0;
         for (name, data) in values(&k) {
-            if data == PREF && listed(cfg, &name) {
+            if data == PREF && (listed(cfg, &name) || by_agent(&name)) {
                 del(&k, &name)?;
                 println!("removed   {name}");
                 n += 1;
             }
         }
+        let _ = std::fs::remove_file(&found);
         println!("{n} apps back on the default GPU (each switches at its next launch)");
         return Ok(());
     }

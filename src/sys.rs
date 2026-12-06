@@ -75,6 +75,8 @@ pub struct Proc {
     /// FILETIME of creation; (pid, create) is the identity that survives pid reuse.
     pub create: i64,
     pub private: u64,
+    /// Terminal-services session (0 = services).
+    pub session: u32,
     name_off: u32,
     name_len: u32,
 }
@@ -95,7 +97,7 @@ impl Table {
     pub fn push(&mut self, pid: u32, ppid: u32, create: i64, private: u64, name: &[u16]) {
         let name_off = self.names.len() as u32;
         self.names.extend_from_slice(name);
-        self.procs.push(Proc { pid, ppid, create, private, name_off, name_len: name.len() as u32 });
+        self.procs.push(Proc { pid, ppid, create, private, session: 0, name_off, name_len: name.len() as u32 });
     }
 
     pub fn name(&self, i: usize) -> &[u16] {
@@ -146,6 +148,9 @@ impl Snapshot {
                 unsafe { std::slice::from_raw_parts(h.name_buf, h.name_len as usize / 2) }
             };
             self.t.push(h.pid as u32, h.ppid as u32, h.create_time, h.private_pages as u64, name);
+            if let Some(last) = self.t.procs.last_mut() {
+                last.session = h.session;
+            }
             if h.next == 0 {
                 break;
             }

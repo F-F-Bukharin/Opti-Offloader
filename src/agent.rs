@@ -1,0 +1,928 @@
+//! The windowless agent behind `opti-offloader.exe`. Runs at sign-in and:
+//! 1. first moves background GPU work to the iGPU: restarts the [igpu] apps still on the
+//!    discrete GPU, and gives windowless background apps that touch the discrete GPU the
+//!    Windows "power saving GPU" preference (they start on the iGPU from then on);
+//! 2. keeps every non-essential process in efficiency mode (EcoQoS, below-normal priority,
+//!    low memory priority so Windows trims it first), except the foreground app, which runs
+//!    free. A foreground hook flips this on every app switch; a 15 s sweep catches new
+//!    processes. Games, AI apps (and everything they started), system and real-time audio
+//!    or capture apps are never touched.
+//!
+//! Cost model: no polling of the foreground; one ~5 ms snapshot per app switch and per sweep.
+
+use crate::act::{self, OpenErr};
+use crate::offload::{self, Ensured};
+use crate::rules::{Classifier, Config, Mode, eq_name};
+use crate::sys::{self, Snapshot, dos_path, image_path, wide};
+use crate::{detect, gpu, pick_session};
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::io::Write;
+use std::path::PathBuf;
+use std::ptr::null;
+use std::time::{Duration, Instant};
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn RegisterClassW(wc: *const WndClass) -> u16;
+    fn CreateWindowExW(
+        ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: isize,
+        menu: isize, inst: isize, param: *const c_void,
+    ) -> isize;
+    fn DefWindowProcW(h: isize, msg: u32, w: usize, l: isize) -> isize;
+    fn GetMessageW(m: *mut Msg, h: isize, min: u32, max: u32) -> i32;
+    fn DispatchMessageW(m: *const Msg) -> isize;
+    fn PostQuitMessage(code: i32);
+    fn SetTimer(h: isize, id: usize, ms: u32, f: *const c_void) -> usize;
+    fn KillTimer(h: isize, id: usize) -> i32;
+    fn SetWinEventHook(min: u32, max: u32, module: isize, f: WinEventProc, pid: u32, tid: u32, flags: u32) -> isize;
+    fn UnhookWinEvent(h: isize) -> i32;
+    fn FindWindowW(class: *const u16, title: *const u16) -> isize;
+    fn PostMessageW(h: isize, msg: u32, w: usize, l: isize) -> i32;
+    fn MessageBoxW(h: isize, text: *const u16, caption: *const u16, kind: u32) -> i32;
+    fn EnumChildWindows(parent: isize, cb: unsafe extern "system" fn(isize, isize) -> i32, l: isize) -> i32;
+    fn DestroyWindow(h: isize) -> i32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> isize;
+    fn CreateMutexW(attrs: *const c_void, owner: i32, name: *const u16) -> isize;
+    fn GetLastError() -> u32;
+    fn GetLocalTime(t: *mut [u16; 8]);
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+    fn WaitForSingleObject(h: isize, ms: u32) -> u32;
+    fn CloseHandle(h: isize) -> i32;
+    fn GetSystemTimeAsFileTime(t: *mut i64);
+}
+
+type WinEventProc = unsafe extern "system" fn(isize, u32, isize, i32, i32, u32, u32);
+type WndProc = unsafe extern "system" fn(isize, u32, usize, isize) -> isize;
+
+/// WNDCLASSW (x64).
+#[repr(C)]
+struct WndClass {
+    style: u32,
+    proc_: WndProc,
+    cls_extra: i32,
+    wnd_extra: i32,
+    inst: isize,
+    icon: isize,
+    cursor: isize,
+    bg: isize,
+    menu: *const u16,
+    name: *const u16,
+}
+const _: () = assert!(size_of::<WndClass>() == 72);
+
+/// MSG (x64).
+#[repr(C)]
+struct Msg {
+    hwnd: isize,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    pt: [i32; 2],
+    private: u32,
+}
+const _: () = assert!(size_of::<Msg>() == 48);
+
+const WM_DESTROY: u32 = 0x0002;
+const WM_CLOSE: u32 = 0x0010;
+const WM_QUERYENDSESSION: u32 = 0x0011;
+const WM_ENDSESSION: u32 = 0x0016;
+const WM_TIMER: u32 = 0x0113;
+const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const MB_ICONINFORMATION: u32 = 0x40;
+const MB_ICONERROR: u32 = 0x10;
+const PRIORITY_ABOVE_NORMAL: [u32; 3] = [0x8000, 0x0080, 0x0100]; // above normal, high, realtime
+
+const CLASS: &str = "OptiOffloaderAgent";
+const APP: &str = "Opti-Offloader";
+const RUN_NAME: &str = "OptiOffloader";
+const TIMER_SWEEP: usize = 1;
+const TIMER_STOP: usize = 2;
+const TIMER_FG: usize = 3;
+/// Foreground changes settle for this long before we act (Alt-Tab passes through the switcher).
+const FG_DEBOUNCE_MS: u32 = 75;
+const NORMAL: u32 = 0x0020;
+const BELOW_NORMAL: u32 = 0x4000;
+/// The exact state efficiency mode leaves (below-normal priority, low memory priority).
+/// A process that shows it without being ours inherited it from a slowed parent.
+const THROTTLED_SIG: (u32, u32) = (BELOW_NORMAL, 2);
+const SWEEP_MS: u32 = 15_000;
+/// iGPU passes after start, in seconds: apps started at sign-in come up over a few minutes.
+const IGPU_PASSES: [u64; 5] = [0, 30, 90, 180, 300];
+const DISCOVER_EVERY: Duration = Duration::from_secs(600);
+/// Discovery leaves alone processes younger than this (a game still opening its window)
+/// and anything holding more than `DISCOVER_MAX` on the discrete GPU (likely a game).
+const DISCOVER_MIN_AGE_S: i64 = 180;
+const DISCOVER_MAX: u64 = 512 << 20;
+
+fn data_dir() -> PathBuf {
+    act::journal_path().parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn install_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    base.join("Programs").join(APP)
+}
+
+/// Append-only log with local timestamps; restarted when it passes 1 MB.
+struct Log(Option<std::fs::File>);
+
+impl Log {
+    fn open() -> Log {
+        let dir = data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("agent.log");
+        if std::fs::metadata(&p).is_ok_and(|m| m.len() > 1 << 20) {
+            let _ = std::fs::rename(&p, dir.join("agent.old.log"));
+        }
+        Log(std::fs::OpenOptions::new().create(true).append(true).open(p).ok())
+    }
+    fn line(&mut self, s: &str) {
+        let mut t = [0u16; 8];
+        unsafe { GetLocalTime(&mut t) };
+        if let Some(f) = self.0.as_mut() {
+            let _ = writeln!(f, "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {s}", t[0], t[1], t[3], t[4], t[5], t[6]);
+        }
+    }
+}
+
+/// A process we put in efficiency mode, with what to put back.
+struct Thr {
+    pid: u32,
+    create: i64,
+    prio: u32,
+    memp: u32,
+    name: String,
+}
+
+struct Agent {
+    cfg: Config,
+    snap: Snapshot,
+    c: Classifier,
+    path: Vec<u16>,
+    me: u32,
+    session: u32,
+    throttled: Vec<Thr>,
+    /// Processes we can't open, or that set their own above-normal priority: left alone.
+    skip: Vec<(u32, i64)>,
+    fg: u32,
+    start: Instant,
+    passes: usize,
+    last_discovery: Instant,
+    discovered: Vec<String>,
+    log: Log,
+    journal: PathBuf,
+    hwnd: isize,
+    pending_fg: u32,
+    game_running: bool,
+    /// Lowercase exe names of apps in a call (mic or camera in use): never slowed.
+    in_call: Vec<String>,
+    /// Processes we already lifted back to normal after they inherited efficiency mode.
+    normalized: Vec<(u32, i64)>,
+}
+
+/// Whether `i` or one of its ancestors (up to 16 levels) is named in `list`.
+fn in_tree_of(t: &crate::sys::Table, c: &Classifier, i: usize, list: &[Box<str>]) -> bool {
+    let mut k = i;
+    for _ in 0..16 {
+        if Config::listed(list, t.name(k)) {
+            return true;
+        }
+        match c.parent(t, k) {
+            Some(p) => k = p,
+            None => return false,
+        }
+    }
+    false
+}
+
+thread_local! {
+    static AGENT: RefCell<Option<Agent>> = const { RefCell::new(None) };
+}
+
+fn with_agent(f: impl FnOnce(&mut Agent)) {
+    AGENT.with(|a| {
+        if let Ok(mut g) = a.try_borrow_mut() {
+            if let Some(agent) = g.as_mut() {
+                f(agent);
+            }
+        }
+    });
+}
+
+fn now_filetime() -> i64 {
+    let mut t = 0i64;
+    unsafe { GetSystemTimeAsFileTime(&mut t) };
+    t
+}
+
+impl Agent {
+    /// Re-reads processes and the session (game / AI), so protection is current.
+    fn refresh(&mut self) -> bool {
+        if let Err(e) = self.snap.refresh() {
+            self.log.line(&format!("snapshot failed: {e}"));
+            return false;
+        }
+        let det = detect(&self.cfg, &self.snap, &mut self.path);
+        self.game_running = !det.games.is_empty();
+        self.in_call = offload::apps_in_call();
+        let (s, _) = pick_session(&det, None);
+        // Passive: the agent never kills, so no app is "killed by this mode" here.
+        self.c.run(&self.cfg, &self.snap.t, Mode::Passive, s, &det.root, self.me);
+        true
+    }
+
+    /// The foreground app's processes: its exe name everywhere, plus (unless it is the
+    /// shell or a protected app) everything it started, e.g. Claude's tools.
+    fn free_set(&self) -> Vec<bool> {
+        let t = &self.snap.t;
+        let n = t.procs.len();
+        let mut free = vec![false; n];
+        let Some(mut fi) = (0..n).find(|&i| t.procs[i].pid == self.fg) else { return free };
+        // UWP apps: the window belongs to ApplicationFrameHost; the app is a child window's owner
+        if eq_name(t.name(fi), "applicationframehost.exe") {
+            if let Some(real) = uwp_child_pid(unsafe { act::GetForegroundWindow() }, self.fg) {
+                if let Some(j) = (0..n).find(|&i| t.procs[i].pid == real) {
+                    fi = j;
+                }
+            }
+        }
+        let mut root = fi;
+        for _ in 0..64 {
+            match self.c.parent(t, root) {
+                Some(p) if t.name(p) == t.name(fi) => root = p,
+                _ => break,
+            }
+        }
+        let tree = !self.c.protected[root];
+        for i in 0..n {
+            let calling = !self.in_call.is_empty() && self.in_call.iter().any(|x| eq_name(t.name(i), x));
+            if t.name(i) == t.name(fi) || calling {
+                free[i] = true;
+                continue;
+            }
+            if tree {
+                let (mut k, mut d) = (i, 0);
+                while d < 64 {
+                    match self.c.parent(t, k) {
+                        Some(p) if p == root => {
+                            free[i] = true;
+                            break;
+                        }
+                        Some(p) => k = p,
+                        None => break,
+                    }
+                    d += 1;
+                }
+            }
+        }
+        free
+    }
+
+    /// Efficiency mode for every non-essential process except the foreground app.
+    fn apply(&mut self) {
+        if !self.refresh() {
+            return;
+        }
+        let free = self.free_set();
+        let t = &self.snap.t;
+        let n = t.procs.len();
+        let want: Vec<bool> = (0..n)
+            .map(|i| {
+                let p = t.procs[i];
+                p.pid > 4
+                    && p.pid != self.me
+                    && p.session == self.session
+                    && !self.c.protected[i]
+                    && !free[i]
+                    && !Config::listed(&self.cfg.launchers, t.name(i))
+                    && !in_tree_of(t, &self.c, i, &self.cfg.keep_gpu)
+                    && !self.skip.iter().any(|s| s.0 == p.pid && s.1 == p.create)
+            })
+            .collect();
+        let mut by_pid: Vec<(u32, usize)> = (0..n).map(|i| (t.procs[i].pid, i)).collect();
+        by_pid.sort_unstable();
+        let index = |pid: u32| by_pid.binary_search_by_key(&pid, |e| e.0).ok().map(|k| by_pid[k].1);
+        let mut changed = false;
+        let mut freed = 0;
+        let mut errors: Vec<String> = Vec::new();
+
+        // give back what is now foreground or protected; forget what exited
+        self.throttled.retain(|th| {
+            let Some(i) = index(th.pid).filter(|&i| t.procs[i].create == th.create) else {
+                changed = true;
+                return false;
+            };
+            if want[i] {
+                return true;
+            }
+            changed = true;
+            freed += 1;
+            match act::unthrottle_pid(th.pid, th.create, th.prio, th.memp) {
+                Ok(()) | Err(OpenErr::Gone) => {}
+                Err(e) => errors.push(format!("release {} ({}): {}", th.name, th.pid, e.text())),
+            }
+            false
+        });
+
+        let mut added = 0;
+        for i in 0..n {
+            if !want[i] {
+                continue;
+            }
+            let p = t.procs[i];
+            if self.throttled.iter().any(|th| th.pid == p.pid && th.create == p.create) {
+                continue;
+            }
+            // an app that raised its own priority (audio, capture) knows it needs the CPU
+            match act::priorities_of(p.pid, p.create) {
+                Some((prio, _)) if PRIORITY_ABOVE_NORMAL.contains(&prio) => {
+                    self.skip.push((p.pid, p.create));
+                    continue;
+                }
+                Some(_) => {}
+                None => {
+                    self.skip.push((p.pid, p.create)); // not ours to open (elevated, other user)
+                    continue;
+                }
+            }
+            match act::throttle_pid(p.pid, p.create) {
+                Ok((prio, memp)) => {
+                    // inherited from a slowed parent: its real state is normal
+                    let (prio, memp) = if (prio, memp) == THROTTLED_SIG { (NORMAL, 5) } else { (prio, memp) };
+                    self.throttled.push(Thr {
+                        pid: p.pid,
+                        create: p.create,
+                        prio,
+                        memp,
+                        name: String::from_utf16_lossy(t.name(i)),
+                    });
+                    added += 1;
+                    changed = true;
+                }
+                Err(OpenErr::Gone) => {}
+                Err(_) => self.skip.push((p.pid, p.create)),
+            }
+        }
+        // Lift processes that inherited efficiency mode from a slowed parent but must run
+        // free: the foreground app and AI apps (never games: we don't open their processes).
+        let mut lifted = 0;
+        for i in 0..n {
+            let p = t.procs[i];
+            let ai = Config::listed(&self.cfg.ai, t.name(i));
+            if p.session != self.session
+                || !(ai || (free[i] && !self.c.protected[i]))
+                || self.throttled.iter().any(|th| th.pid == p.pid && th.create == p.create)
+                || self.normalized.iter().any(|s| s.0 == p.pid && s.1 == p.create)
+            {
+                continue;
+            }
+            if act::priorities_of(p.pid, p.create) == Some(THROTTLED_SIG)
+                && act::unthrottle_pid(p.pid, p.create, NORMAL, 5).is_ok()
+            {
+                lifted += 1;
+            }
+            self.normalized.push((p.pid, p.create));
+        }
+        if lifted > 0 {
+            errors.push(format!("lifted {lifted} processes that had inherited efficiency mode"));
+        }
+        // forget skipped processes that exited, so pids can be reused safely
+        let alive = |s: &(u32, i64)| index(s.0).is_some_and(|i| t.procs[i].create == s.1);
+        self.skip.retain(alive);
+        self.normalized.retain(alive);
+        for e in errors {
+            self.log.line(&e);
+        }
+        if changed {
+            if added + freed > 0 {
+                let fg = (0..n).find(|&i| t.procs[i].pid == self.fg).map(|i| String::from_utf16_lossy(t.name(i)));
+                self.log.line(&format!(
+                    "efficiency: +{added} -{freed}, {} in efficiency mode; foreground {}",
+                    self.throttled.len(),
+                    fg.as_deref().unwrap_or("?")
+                ));
+            }
+            self.write_journal();
+        }
+    }
+
+    /// Restarts [igpu] apps still on the discrete GPU, then discovers windowless background
+    /// apps on it and gives them the iGPU preference.
+    fn igpu_pass(&mut self) {
+        if !self.refresh() {
+            return;
+        }
+        let v = match gpu::read() {
+            Ok(v) => v,
+            Err(e) => {
+                self.log.line(&format!("iGPU pass skipped: VRAM counters unavailable ({e})"));
+                return;
+            }
+        };
+        let Some(luid) = gpu::low_power_luid().filter(|&l| !gpu::pdh_name(l).eq_ignore_ascii_case(&v.adapter)) else {
+            self.log.line("iGPU pass skipped: no second GPU");
+            return;
+        };
+        let moves = act::igpu_moves(&self.cfg, &self.snap.t, &self.c, &v, luid);
+        if self.game_running && moves.iter().any(|m| m.skip.is_none()) {
+            self.log.line("iGPU restarts postponed: a game is running");
+        } else if moves.iter().any(|m| m.skip.is_none()) {
+            let mut report = Vec::new();
+            match act::igpu_restart(&self.cfg, &self.snap, &self.c, &moves, luid, &mut report) {
+                Ok(_) => {}
+                Err(e) => report.push(format!("restart failed: {e}")),
+            }
+            for l in report {
+                self.log.line(l.trim());
+            }
+        }
+        self.discover(&v);
+        self.log.line(&format!("iGPU pass done: discrete GPU {} MB in use", v.adapter_used >> 20));
+    }
+
+    /// Windowless background processes on the discrete GPU get the iGPU preference (from
+    /// their next start). Never: protected, games, AI, [keep-gpu], Windows' own, apps with a
+    /// visible window (you use those), the young (a game still starting) or the huge.
+    fn discover(&mut self, v: &gpu::Vram) {
+        self.last_discovery = Instant::now();
+        let t = &self.snap.t;
+        let wins = act::top_windows();
+        // exe names that own a visible window: the whole app counts as in use
+        let mut windowed: Vec<&[u16]> = Vec::new();
+        for &(pid, _) in &wins {
+            if let Some(i) = (0..t.procs.len()).find(|&i| t.procs[i].pid == pid) {
+                windowed.push(t.name(i));
+            }
+        }
+        let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()).to_ascii_lowercase() + "\\";
+        let now = now_filetime();
+        let mut lines = Vec::new();
+        for i in 0..t.procs.len() {
+            let p = t.procs[i];
+            let used = v.of(p.pid);
+            let name = t.name(i);
+            if used == 0
+                || used > DISCOVER_MAX
+                || p.session != self.session
+                || self.c.protected[i]
+                || (now - p.create) / 10_000_000 < DISCOVER_MIN_AGE_S
+                || Config::listed(&self.cfg.keep_gpu, name)
+                || Config::listed(&self.cfg.ai, name)
+                || Config::listed(&self.cfg.ai_protect, name)
+                || windowed.iter().any(|w| *w == name)
+                || in_tree_of(t, &self.c, i, &self.cfg.keep_gpu)
+            {
+                continue;
+            }
+            if image_path(p.pid, &mut self.path) && self.cfg.is_game(&self.path) {
+                continue;
+            }
+            let Some(exe) = dos_path(p.pid) else { continue };
+            if exe.to_ascii_lowercase().starts_with(&windir) || self.discovered.iter().any(|d| d.eq_ignore_ascii_case(&exe)) {
+                continue;
+            }
+            match offload::ensure(&exe) {
+                Ok(Ensured::Set) => {
+                    lines.push(format!("iGPU preference set (applies at its next start): {exe} ({} MB on the discrete GPU)", used >> 20));
+                    let _ = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(data_dir().join("agent-igpu.txt"))
+                        .and_then(|mut f| writeln!(f, "{exe}"));
+                }
+                Ok(_) => {}
+                Err(e) => lines.push(format!("iGPU preference for {exe}: {e}")),
+            }
+            self.discovered.push(exe);
+        }
+        for l in lines {
+            self.log.line(&l);
+        }
+    }
+
+    fn tick(&mut self) {
+        let el = self.start.elapsed().as_secs();
+        let due = IGPU_PASSES.iter().filter(|&&s| el >= s).count();
+        if due > self.passes {
+            self.passes = due;
+            self.igpu_pass();
+        } else if self.last_discovery.elapsed() >= DISCOVER_EVERY {
+            if self.refresh() {
+                if let Ok(v) = gpu::read() {
+                    self.discover(&v);
+                }
+            }
+        }
+        self.apply();
+    }
+
+    /// Current efficiency set, rewritten whole (tmp + rename) so a crash leaves a usable record.
+    fn write_journal(&mut self) {
+        if self.throttled.is_empty() {
+            let _ = std::fs::remove_file(&self.journal);
+            return;
+        }
+        let mut body = String::new();
+        for th in &self.throttled {
+            body.push_str(&format!("T\t{}\t{}\t{}\t{}\t{}\n", th.pid, th.create, th.prio, th.memp, th.name));
+        }
+        let tmp = self.journal.with_extension("tmp");
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.journal);
+        }
+    }
+
+    /// Everything back to normal (on exit, sign-out, or --stop). Entries that fail stay in
+    /// the journal for the next start.
+    fn release_all(&mut self) {
+        let n = self.throttled.len();
+        let all: Vec<Thr> = self.throttled.drain(..).collect();
+        for th in all {
+            match act::unthrottle_pid(th.pid, th.create, th.prio, th.memp) {
+                Ok(()) | Err(OpenErr::Gone) => {}
+                Err(_) => self.throttled.push(th),
+            }
+        }
+        let kept = self.throttled.len();
+        self.write_journal();
+        self.log.line(&format!("released {} processes from efficiency mode ({kept} kept for retry)", n - kept));
+    }
+}
+
+/// Undoes a journal left by an agent that crashed or was killed. Entries that fail stay.
+fn restore_stale(journal: &PathBuf, log: &mut Log) {
+    let Ok(text) = std::fs::read_to_string(journal) else { return };
+    let (mut n, mut keep) = (0, String::new());
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 5 || f[0] != "T" {
+            continue;
+        }
+        if let (Ok(pid), Ok(create), Ok(prio), Ok(memp)) = (f[1].parse(), f[2].parse(), f[3].parse::<u32>(), f[4].parse::<u32>()) {
+            // older runs saved an inherited slowed state as "original"
+            let (prio, memp) = if (prio, memp) == THROTTLED_SIG { (NORMAL, 5) } else { (prio, memp) };
+            match act::unthrottle_pid(pid, create, prio, memp) {
+                Ok(()) => n += 1,
+                Err(OpenErr::Gone) => {}
+                Err(_) => {
+                    keep.push_str(line);
+                    keep.push('\n');
+                }
+            }
+        }
+    }
+    if keep.is_empty() {
+        let _ = std::fs::remove_file(journal);
+    } else {
+        let _ = std::fs::write(journal, keep);
+    }
+    log.line(&format!("released {n} processes left in efficiency mode by an earlier run"));
+}
+
+/// The owner of a UWP app's content: the first child window owned by another process.
+fn uwp_child_pid(frame: isize, frame_pid: u32) -> Option<u32> {
+    unsafe extern "system" fn each(w: isize, l: isize) -> i32 {
+        // SAFETY: `l` points at the (frame pid, found pid) pair below, alive during the call.
+        let st = unsafe { &mut *(l as *mut (u32, u32)) };
+        let pid = act::window_pid(w);
+        if pid != 0 && pid != st.0 {
+            st.1 = pid;
+            return 0;
+        }
+        1
+    }
+    let mut st = (frame_pid, 0u32);
+    unsafe { EnumChildWindows(frame, each, &mut st as *mut (u32, u32) as isize) };
+    (st.1 != 0).then_some(st.1)
+}
+
+unsafe extern "system" fn on_foreground(_hook: isize, _event: u32, hwnd: isize, _obj: i32, _child: i32, _thread: u32, _time: u32) {
+    let pid = act::window_pid(hwnd);
+    with_agent(|a| {
+        // Alt-Tab and the taskbar briefly hand focus to the shell: not a real app switch
+        let t = &a.snap.t;
+        let shell = (0..t.procs.len()).any(|i| t.procs[i].pid == pid && eq_name(t.name(i), "explorer.exe"));
+        if pid == 0 || shell {
+            return;
+        }
+        a.pending_fg = pid;
+        // one-shot: restarts the debounce on every change, fires once things settle
+        unsafe { SetTimer(a.hwnd, TIMER_FG, FG_DEBOUNCE_MS, null()) };
+    });
+}
+
+unsafe extern "system" fn wnd_proc(h: isize, msg: u32, w: usize, l: isize) -> isize {
+    match msg {
+        WM_TIMER if w == TIMER_SWEEP => {
+            with_agent(Agent::tick);
+            0
+        }
+        WM_TIMER if w == TIMER_FG => {
+            unsafe { KillTimer(h, TIMER_FG) };
+            with_agent(|a| {
+                if a.pending_fg != 0 && a.pending_fg != a.fg {
+                    a.fg = a.pending_fg;
+                    a.apply();
+                }
+            });
+            0
+        }
+        WM_TIMER if w == TIMER_STOP => {
+            unsafe { DestroyWindow(h) };
+            0
+        }
+        WM_QUERYENDSESSION => 1,
+        WM_ENDSESSION => {
+            if w != 0 {
+                with_agent(Agent::release_all);
+            }
+            0
+        }
+        WM_CLOSE => {
+            unsafe { DestroyWindow(h) };
+            0
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            0
+        }
+        _ => unsafe { DefWindowProcW(h, msg, w, l) },
+    }
+}
+
+fn agent_window() -> isize {
+    let class = wide(CLASS);
+    unsafe { FindWindowW(class.as_ptr(), null()) }
+}
+
+#[derive(PartialEq)]
+enum Stop {
+    NotRunning,
+    Stopped,
+    StillRunning,
+}
+
+/// Asks a running agent to release everything and exit, and waits for its process to end.
+fn stop_running() -> Stop {
+    let h = agent_window();
+    if h == 0 {
+        return Stop::NotRunning;
+    }
+    let pid = act::window_pid(h);
+    let proc_ = if pid != 0 { unsafe { OpenProcess(0x0010_0000, 0, pid) } } else { 0 }; // SYNCHRONIZE
+    unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
+    let exited = if proc_ != 0 {
+        let r = unsafe { WaitForSingleObject(proc_, 15_000) } == 0;
+        unsafe { CloseHandle(proc_) };
+        r
+    } else {
+        (0..150).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            agent_window() == 0
+        })
+    };
+    if exited { Stop::Stopped } else { Stop::StillRunning }
+}
+
+/// The agent's message loop. `for_secs`: exit (releasing everything) after that long.
+fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
+    let name = wide("Local\\OptiOffloaderAgent");
+    let mutex = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
+    if mutex == 0 || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        return Ok("already running".into());
+    }
+    let mut log = Log::open();
+    let journal = data_dir().join("agent-journal.txt");
+    restore_stale(&journal, &mut log);
+    let mut args = Vec::new();
+    let (cfg, from) = crate::load_config(&mut args)?;
+    let me = unsafe { sys::GetCurrentProcessId() };
+    let mut snap = Snapshot::new();
+    snap.refresh()?;
+    let session = snap.t.procs.iter().find(|p| p.pid == me).map_or(1, |p| p.session);
+    log.line(&format!("started (pid {me}, session {session}, config {from})"));
+    if let Some(pkg) = offload::packaged_ancestor(&snap) {
+        log.line(&format!("warning: running inside {pkg}; iGPU preferences it sets are only seen by that app"));
+    }
+
+    let class = wide(CLASS);
+    let inst = unsafe { GetModuleHandleW(null()) };
+    let wc = WndClass {
+        style: 0,
+        proc_: wnd_proc,
+        cls_extra: 0,
+        wnd_extra: 0,
+        inst,
+        icon: 0,
+        cursor: 0,
+        bg: 0,
+        menu: null(),
+        name: class.as_ptr(),
+    };
+    if unsafe { RegisterClassW(&wc) } == 0 {
+        return Err(format!("RegisterClassW failed: {}", unsafe { GetLastError() }));
+    }
+    let title = wide(APP);
+    let hwnd = unsafe { CreateWindowExW(0, class.as_ptr(), title.as_ptr(), 0, 0, 0, 0, 0, 0, 0, inst, null()) };
+    if hwnd == 0 {
+        return Err(format!("CreateWindowExW failed: {}", unsafe { GetLastError() }));
+    }
+
+    let fg = act::window_pid(unsafe { act::GetForegroundWindow() });
+    AGENT.with(|a| {
+        *a.borrow_mut() = Some(Agent {
+            cfg,
+            snap,
+            c: Classifier::default(),
+            path: Vec::new(),
+            me,
+            session,
+            throttled: Vec::new(),
+            skip: Vec::new(),
+            fg,
+            start: Instant::now(),
+            passes: 1,
+            last_discovery: Instant::now(),
+            discovered: Vec::new(),
+            log,
+            journal,
+            hwnd,
+            pending_fg: 0,
+            game_running: false,
+            in_call: Vec::new(),
+            normalized: Vec::new(),
+        })
+    });
+    // first thing: background GPU work to the iGPU, then efficiency mode
+    with_agent(|a| {
+        a.igpu_pass();
+        a.apply();
+    });
+
+    let hook = unsafe { SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0, on_foreground, 0, 0, WINEVENT_SKIPOWNPROCESS) };
+    unsafe { SetTimer(hwnd, TIMER_SWEEP, SWEEP_MS, null()) };
+    if let Some(s) = for_secs {
+        unsafe { SetTimer(hwnd, TIMER_STOP, s.saturating_mul(1000), null()) };
+    }
+    let mut msg: Msg = unsafe { std::mem::zeroed() };
+    while unsafe { GetMessageW(&mut msg, 0, 0, 0) } > 0 {
+        unsafe { DispatchMessageW(&msg) };
+    }
+    if hook != 0 {
+        unsafe { UnhookWinEvent(hook) };
+    }
+    with_agent(|a| {
+        a.release_all();
+        a.log.line("stopped");
+    });
+    Ok("stopped".into())
+}
+
+/// Runs `args` again outside the packaged app we were started from (e.g. Claude Desktop),
+/// where registry and AppData writes would land in that app's private copy.
+fn run_outside(args: &str) -> Option<Result<String, String>> {
+    if std::env::args().any(|a| a == "--outside") {
+        return None; // already the relaunched copy: never relaunch again
+    }
+    let mut snap = Snapshot::new();
+    snap.refresh().ok()?;
+    let pkg = offload::packaged_ancestor(&snap)?;
+    let exe = std::env::current_exe().ok()?.to_string_lossy().into_owned();
+    let r = act::launch_wait(&exe, &format!("\"{exe}\" {args} --quiet --outside"), &snap, 120_000);
+    Some(match r {
+        Ok(0) => Ok(format!("done outside {pkg}")),
+        Ok(code) => Err(format!("failed outside {pkg} (exit code {code}); see {}", data_dir().join("agent.log").display())),
+        Err(e) => Err(e),
+    })
+}
+
+fn install() -> Result<String, String> {
+    if let Some(r) = run_outside("--install") {
+        return r;
+    }
+    let mut log = Log::open();
+    let src = std::env::current_exe().map_err(|e| e.to_string())?;
+    let src_dir = src.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let dest = install_dir();
+    std::fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    if stop_running() == Stop::StillRunning {
+        return Err("the running agent didn't exit within 15 s; nothing was changed".into());
+    }
+    let agent = dest.join("opti-offloader.exe");
+    let same = |a: &std::path::Path, b: &std::path::Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    };
+    let copy = |from: &std::path::Path, to: &std::path::Path| -> Result<(), String> {
+        if !same(from, to) {
+            std::fs::copy(from, to).map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()))?;
+        }
+        Ok(())
+    };
+    copy(&src, &agent)?;
+    let cli = src_dir.join("kill-optimizer.exe");
+    if cli.exists() {
+        copy(&cli, &dest.join("kill-optimizer.exe"))?;
+    }
+    // config: the one beside the installer, else the current folder's, else built-in;
+    // an existing different config is kept as config.txt.bak
+    let cfg_src = [src_dir.join("config.txt"), PathBuf::from("config.txt")].into_iter().find(|p| p.exists());
+    let new_cfg = match &cfg_src {
+        Some(p) => std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?,
+        None => crate::DEFAULT_CONFIG.to_string(),
+    };
+    crate::rules::parse(&new_cfg)?;
+    let cfg_dst = dest.join("config.txt");
+    if let Ok(old) = std::fs::read_to_string(&cfg_dst) {
+        if old != new_cfg {
+            let _ = std::fs::write(dest.join("config.txt.bak"), old);
+        }
+    }
+    std::fs::write(&cfg_dst, &new_cfg).map_err(|e| format!("{}: {e}", cfg_dst.display()))?;
+    let agent_s = agent.to_string_lossy().into_owned();
+    offload::run_at_signin(RUN_NAME, &format!("\"{agent_s}\""))?;
+    let mut snap = Snapshot::new();
+    snap.refresh()?;
+    let pid = act::launch(&agent_s, &format!("\"{agent_s}\""), &snap, None)?;
+    log.line(&format!("installed to {} (starts at sign-in); agent started, pid {pid}", dest.display()));
+    Ok(format!("Installed to {}.\nIt starts at every sign-in and is running now (pid {pid}).", dest.display()))
+}
+
+fn uninstall() -> Result<String, String> {
+    if let Some(r) = run_outside("--uninstall") {
+        return r;
+    }
+    let mut log = Log::open();
+    let st = stop_running();
+    if st == Stop::NotRunning {
+        restore_stale(&data_dir().join("agent-journal.txt"), &mut log);
+    }
+    offload::run_at_signin(RUN_NAME, "")?;
+    log.line("uninstalled: removed from sign-in");
+    Ok(format!(
+        "Removed from sign-in{}. iGPU preferences stay (undo with: kill-optimizer offload --undo). Files: {}",
+        match st {
+            Stop::Stopped => " and stopped (everything released)",
+            Stop::StillRunning => "; the agent didn't exit within 15 s, stop it in Task Manager",
+            Stop::NotRunning => "",
+        },
+        install_dir().display()
+    ))
+}
+
+const USAGE: &str = "opti-offloader            run the agent (normally started at sign-in)
+opti-offloader --install  copy to %LOCALAPPDATA%\\Programs\\Opti-Offloader, start at sign-in, start now
+opti-offloader --uninstall  stop it and remove it from sign-in
+opti-offloader --stop     stop the running agent (releases everything)
+opti-offloader --for <s>  run for <s> seconds, then release everything and exit (testing)
+add --quiet to skip the message box";
+
+/// Entry point of opti-offloader.exe. Returns the process exit code.
+pub fn main(mut args: Vec<String>) -> i32 {
+    let quiet = match args.iter().position(|a| a == "--quiet") {
+        Some(i) => {
+            args.remove(i);
+            true
+        }
+        None => false,
+    };
+    let (r, show) = match args.first().map(String::as_str) {
+        None => (run_agent(None), false),
+        Some("--for") => (args.get(1).and_then(|s| s.parse().ok()).map(|s| run_agent(Some(s))).unwrap_or_else(|| Err(USAGE.into())), false),
+        Some("--install") => (install(), true),
+        Some("--uninstall") => (uninstall(), true),
+        Some("--stop") => (
+            match stop_running() {
+                Stop::Stopped => Ok("Stopped; everything released.".into()),
+                Stop::StillRunning => Err("The agent didn't exit within 15 s.".into()),
+                Stop::NotRunning => {
+                    // a crashed agent may have left processes slowed: put them back
+                    restore_stale(&data_dir().join("agent-journal.txt"), &mut Log::open());
+                    Ok("Not running (anything a crashed run left slowed was released).".into())
+                }
+            },
+            true,
+        ),
+        Some(_) => (Err(USAGE.into()), true),
+    };
+    let (text, icon, code) = match &r {
+        Ok(t) => (t.clone(), MB_ICONINFORMATION, 0),
+        Err(e) => (e.clone(), MB_ICONERROR, 1),
+    };
+    if code != 0 {
+        Log::open().line(&format!("error: {text}"));
+    }
+    if show && !quiet {
+        let (t, c) = (wide(&text), wide(APP));
+        unsafe { MessageBoxW(0, t.as_ptr(), c.as_ptr(), icon) };
+    }
+    code
+}

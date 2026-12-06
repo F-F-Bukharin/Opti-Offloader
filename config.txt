@@ -86,6 +86,31 @@ EasyAntiCheat_EOS.exe
 BEService.exe
 FACEIT.exe
 FACEITService.exe
+# Windows shell surfaces: slowing them makes Start, search and the lock screen lag
+SearchHost.exe
+ShellHost.exe
+LockApp.exe
+ApplicationFrameHost.exe
+# input hooks: a starved low-level hook delays every key and click
+AutoHotkey.exe
+AutoHotkey64.exe
+AutoHotkeyU64.exe
+lghub.exe
+lghub_agent.exe
+lghub_system_tray.exe
+RazerAppEngine.exe
+PowerToys.exe
+PowerToys.KeyboardManagerEngine.exe
+# real-time audio and capture: never slowed down
+NVIDIA Broadcast.exe
+AMDNoiseSuppression.exe
+obs64.exe
+obs32.exe
+Streamlabs OBS.exe
+voicemeeter.exe
+voicemeeterpro.exe
+voicemeeter8.exe
+voicemeeter8x64.exe
 
 # Local AI apps: one of these running starts an AI session. They and everything they started are protected.
 [ai]
@@ -140,6 +165,7 @@ qt RadeonSoftware.exe
 # Windows redirects the registry writes into that app's private copy, where nothing sees them.
 [offload]
 steam.exe
+Code.exe
 RadeonSoftware.exe
 Hydra.exe
 wallpaper64.exe
@@ -154,3 +180,39 @@ SignalRgb.exe
 QtWebEngineProcess.exe
 NZXT CAM.exe
 CurseForge.exe
+
+# The agent (opti-offloader) never moves these to the iGPU, even when they run windowless
+# in the background: capture, AI and creative apps that need the discrete GPU when you use them.
+[keep-gpu]
+SnippingTool.exe
+ScreenClippingHost.exe
+NVIDIA Overlay.exe
+ShareX.exe
+obs64.exe
+obs32.exe
+Streamlabs OBS.exe
+NVIDIA Broadcast.exe
+NVIDIA app.exe
+blender.exe
+Resolve.exe
+RobloxStudioBeta.exe
+Unity.exe
+UnrealEditor.exe
+Bionic.exe
+LM Studio.exe
+llama-server.exe
+
+# Game launchers. The agent never puts them in efficiency mode: a game started by a slowed
+# launcher would inherit its below-normal priority for its whole session.
+[launchers]
+steam.exe
+RiotClientServices.exe
+EpicGamesLauncher.exe
+Battle.net.exe
+EADesktop.exe
+upc.exe
+UbisoftConnect.exe
+GalaxyClient.exe
+Playnite.DesktopApp.exe
+heroic.exe
+XboxPcApp.exe

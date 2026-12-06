@@ -75,6 +75,12 @@ pub struct Config {
     pub offload: Vec<Box<str>>,
     /// Apps restarted on the iGPU when a session starts, and how each is pointed at it.
     pub igpu: Vec<(Box<str>, Via)>,
+    /// Never moved to the iGPU by the agent's discovery (capture, AI, creative apps),
+    /// nor anything they started.
+    pub keep_gpu: Vec<Box<str>>,
+    /// Game launchers: the agent never slows them, because a game inherits its launcher's
+    /// priority when it starts.
+    pub launchers: Vec<Box<str>>,
 }
 
 /// Split off the first whitespace-separated token.
@@ -106,7 +112,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
         }
         if line.starts_with('[') && line.ends_with(']') {
             section = match &line[1..line.len() - 1] {
-                s @ ("apps" | "protect" | "ai" | "ai-protect" | "game-paths" | "not-games" | "services" | "offload" | "igpu") => s,
+                s @ ("apps" | "protect" | "ai" | "ai-protect" | "game-paths" | "not-games" | "services" | "offload" | "igpu" | "keep-gpu" | "launchers") => s,
                 other => return Err(format!("config line {}: unknown section [{}]", n + 1, other)),
             };
             continue;
@@ -157,6 +163,8 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "game-paths" => c.game_paths.push(lower()),
             "not-games" => c.not_games.push(lower()),
             "offload" => c.offload.push(lower()),
+            "keep-gpu" => c.keep_gpu.push(lower()),
+            "launchers" => c.launchers.push(lower()),
             "igpu" => {
                 let (flag, rest) = token(line);
                 let (via, name) = match flag {

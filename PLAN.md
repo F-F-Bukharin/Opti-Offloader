@@ -215,6 +215,68 @@ A moved app keeps about 20-30 MB of presentation surfaces on the GPU that drives
 - Wallpaper Engine startup when launched by Explorer: check after a reboot.
 - Confirm after a reboot that login-started apps land on the iGPU on their own.
 
+## Startup agent, built (2026-12-06 night)
+
+Asked for: an executable that starts at sign-in. First thing, it forces everything non-essential to the iGPU and puts it in efficiency mode, so VRAM and RAM go to what matters. Only foreground apps use resources freely.
+
+- **`opti-offloader.exe`:** a second binary over the same library (`src/lib.rs`, `src/agent.rs`), built windowless (`windows_subsystem = "windows"`), so no console flashes at sign-in.
+  - **Install:** `--install` copies it, the CLI and the config to `%LOCALAPPDATA%\Programs\Opti-Offloader`, writes HKCU `Run\OptiOffloader` and starts it with Explorer as parent. Run from inside Claude's container, it reruns itself outside first, because writes to AppData and the registry would otherwise land in Claude's private copy (measured: the `Kill-Optimizer` folder written from Claude's shell doesn't exist outside it).
+  - **Other commands:** `--stop` and `--uninstall` release everything. `--for <s>` is for tests.
+- **iGPU pass** at start, then at 30 s, 90 s, 3 min and 5 min (apps that start late at sign-in), then discovery every 10 min.
+  - It restarts the `[igpu]` apps still on the 5080.
+  - Discovery gives the Windows iGPU preference only to background processes on the 5080 that are:
+    - windowless (no visible window for that exe name);
+    - older than 3 min;
+    - using under 512 MB;
+    - not a game, AI app, `[keep-gpu]` app or part of Windows.
+    
+    So Blender or Roblox Studio are never moved behind your back. Each preference it sets is logged and listed in `agent-igpu.txt`.
+- **Efficiency mode** (EcoQoS, below-normal priority, low memory priority) applies to every process in your session except:
+  - the foreground app's group: its exe name everywhere, plus everything it started (Claude's tools, for example), unless it is the shell;
+  - protected processes: games and their trees, AI apps and their trees (Claude too in an AI session), system processes, real-time audio and capture apps (`[protect]`);
+  - apps that set themselves above normal (SignalRGB runs High, Firefox raises its GPU process).
+  
+  A foreground hook (`EVENT_SYSTEM_FOREGROUND`) re-plans on every app switch with no polling, and a 15 s sweep picks up new processes. The current set is kept in `agent-journal.txt`, released on exit, sign-out or `--stop`, and replayed after a crash.
+- **Live test** (60 s run outside Claude):
+  - 83 processes went into efficiency mode.
+  - The foreground app (Discord at that moment) stayed free.
+  - At exit all 83 were released and their priorities were back to normal.
+  - Discovery set one preference (Snipping Tool, 107 MB on the 5080).
+- **Installed** at 18:49. Run key verified from outside, agent running (parent Explorer), 93 processes in efficiency mode.
+  - Cost: 0.23 s CPU in its first minute, 6.6 MB private. A steady-state measurement follows below.
+  - Binaries: agent 302 KB, CLI 346 KB.
+
+### Opus review of the agent: fixed and reinstalled 19:10
+- **HIGH: games inherited efficiency mode from Steam.**
+  - A child process inherits its parent's below-normal priority and low memory priority. The agent had slowed `steam.exe`, and it never touches games, so a game launched from Steam would have run slowed for its whole session.
+  - Fixes:
+    - New `[launchers]` list (Steam, Riot, Epic, Battle.net, EA, Ubisoft, GOG, Playnite, Heroic, Xbox). The agent never slows these.
+    - Processes that show the exact efficiency signature without being ours are recorded with their real state (normal).
+    - The foreground app and AI apps that inherited it are lifted back to normal. Games are never opened.
+  - Checked live: steam.exe Normal, Steam's UI (steamwebhelper) BelowNormal.
+- **HIGH: helpers of capture and creative apps** (obs-browser-page, obs-ffmpeg-mux) were slowed and could be offloaded. Everything a `[keep-gpu]` app started is now left alone. Snipping Tool, Screen Clipping, NVIDIA Overlay and ShareX were added to `[keep-gpu]`, and the Snipping Tool preference the first run set was removed.
+- **No iGPU restarts while a game runs:** they wait for the next pass.
+- **Shell and input:** SearchHost, ShellHost, LockApp and ApplicationFrameHost, plus input-hook apps (AutoHotkey, G HUB, Razer, PowerToys), are in `[protect]`. Apps in a call (microphone or camera in use, read from Windows' own tracker) stay at full power.
+- **Alt-Tab:** the shell no longer counts as a foreground app, and switches are debounced by 75 ms (it used to slow and free the app you were leaving twice per switch).
+- **Lifecycle:**
+  - `--stop` waits for the agent's process to exit.
+  - The installer refuses to continue if the old agent doesn't exit.
+  - The outside relaunch can't recurse (`--outside` marker, and no plain-child fallback).
+  - Failed releases stay in the journal for a retry.
+  - `--stop` and `--uninstall` replay a crashed run's journal.
+  - Old journals that saved an inherited slowed state as "original" are restored to normal.
+- **Not done yet:**
+  - iGPU restarts still run on the agent's only thread (at most 15 s per app, at sign-in only). A sign-out in that window waits for them.
+  - Running the CLI's `plan --apply` while the agent runs can save the agent's slowed state as "original" (rare).
+- **Measured during the review:** 0.86 s CPU in 9.3 min, 7.2 MB private memory, 131 handles (stable), 1 thread. Snapshot 4.0 ms mean / 7.2 ms worst at 497 processes.
+
+### VRAM: the model's load margin
+- llama-server is started by LM Studio with `--fit on`, which keeps a 1 GB margin per GPU by default. This build reads `LLAMA_ARG_FIT_TARGET` from the environment, so it is set to 256 (MB) as a user variable, written outside Claude's container. LM Studio has to be restarted to pick it up (done 19:00).
+- Loading from the LM Studio window is what applies `--fit`. A CLI load (`lms load`) instead passed a fixed `--n-gpu-layers 14` and left the model almost entirely off the GPU.
+- LM Studio's model-loading guardrail (Custom 15.5 GB) blocks this 31.8 GB model; you set it to Relaxed.
+- To undo the margin change: `reg delete HKCU\Environment /v LLAMA_ARG_FIT_TARGET /f`.
+- Baseline before the margin change: 14.1 GB of the model in VRAM, 326 MB spilled, 60.8 / 62.6 / 72.5 tok/s (200-token runs, greedy). Result: below, once loaded from the window.
+
 ## Next steps
 
 1. **Watcher cost:** at 5-6 ms per snapshot, polling every 4 s costs ~0.15% of one core, over the < 0.1% budget. Drive it by events instead: `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` for games (zero cost while idle), plus a slow 15-30 s poll for LM Studio's model server. Measure before and after.

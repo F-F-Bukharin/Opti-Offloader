@@ -29,6 +29,7 @@ unsafe extern "system" {
     fn GlobalMemoryStatusEx(m: *mut MemStatus) -> i32;
     fn GetLastError() -> u32;
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+    fn GetExitCodeProcess(h: Handle, code: *mut u32) -> i32;
     fn CreateProcessW(
         app: *const u16, cmd: *mut u16, pa: *const c_void, ta: *const c_void, inherit: i32, flags: u32,
         env: *const c_void, cwd: *const u16, si: *const StartupInfoEx, pi: *mut ProcInfo,
@@ -139,6 +140,8 @@ const SYNCHRONIZE: u32 = 0x0010_0000;
 const TOKEN_DUPLICATE: u32 = 0x0002;
 const TOKEN_QUERY: u32 = 0x0008;
 const NORMAL_PRIORITY_CLASS: u32 = 0x0020;
+const IDLE_PRIORITY_CLASS: u32 = 0x0040;
+const STILL_ACTIVE: u32 = 259;
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
 const PROCESS_MEMORY_PRIORITY: i32 = 0;
 const PROCESS_POWER_THROTTLING: i32 = 4;
@@ -176,7 +179,7 @@ impl Drop for Sc {
     }
 }
 
-enum OpenErr {
+pub(crate) enum OpenErr {
     /// Exited, or the pid now belongs to another process.
     Gone,
     Denied,
@@ -184,7 +187,7 @@ enum OpenErr {
 }
 
 impl OpenErr {
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         match self {
             OpenErr::Gone => "already closed".into(),
             OpenErr::Denied => "access denied (needs admin: one-time install not done yet)".into(),
@@ -270,6 +273,48 @@ impl Journal {
     }
 }
 
+/// Efficiency mode for one process: EcoQoS, below-normal priority, low memory priority
+/// (Windows trims its pages first). Returns the previous (priority class, memory
+/// priority) so it can be put back exactly.
+pub(crate) fn throttle_pid(pid: u32, create: i64) -> Result<(u32, u32), OpenErr> {
+    let h = open(pid, create, PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION)?;
+    let prio = unsafe { GetPriorityClass(h.0) };
+    let mut memp = MEMORY_PRIORITY_NORMAL;
+    unsafe { GetProcessInformation(h.0, PROCESS_MEMORY_PRIORITY, (&mut memp as *mut u32).cast(), 4) };
+    let eco = PowerThrottling { version: 1, control: 1, state: 1 };
+    let low = MEMORY_PRIORITY_LOW;
+    // never raise a process the user or the app already set to idle
+    let lower = if prio == IDLE_PRIORITY_CLASS { IDLE_PRIORITY_CLASS } else { BELOW_NORMAL_PRIORITY_CLASS };
+    let ok = unsafe {
+        SetProcessInformation(h.0, PROCESS_POWER_THROTTLING, (&eco as *const PowerThrottling).cast(), 12) != 0
+            && SetPriorityClass(h.0, lower) != 0
+            && SetProcessInformation(h.0, PROCESS_MEMORY_PRIORITY, (&low as *const u32).cast(), 4) != 0
+    };
+    if ok { Ok((prio, memp)) } else { Err(OpenErr::Other(unsafe { GetLastError() })) }
+}
+
+/// Undoes `throttle_pid`: EcoQoS back to Windows' own choice, the saved priorities back.
+pub(crate) fn unthrottle_pid(pid: u32, create: i64, prio: u32, memp: u32) -> Result<(), OpenErr> {
+    let h = open(pid, create, PROCESS_SET_INFORMATION)?;
+    let prio = if prio == 0 { NORMAL_PRIORITY_CLASS } else { prio };
+    let auto = PowerThrottling { version: 1, control: 0, state: 0 };
+    let ok = unsafe {
+        SetProcessInformation(h.0, PROCESS_POWER_THROTTLING, (&auto as *const PowerThrottling).cast(), 12) != 0
+            && SetPriorityClass(h.0, prio) != 0
+            && SetProcessInformation(h.0, PROCESS_MEMORY_PRIORITY, (&memp as *const u32).cast(), 4) != 0
+    };
+    if ok { Ok(()) } else { Err(OpenErr::Other(unsafe { GetLastError() })) }
+}
+
+/// The process's (priority class, memory priority), if it can be read.
+pub(crate) fn priorities_of(pid: u32, create: i64) -> Option<(u32, u32)> {
+    let h = open(pid, create, PROCESS_QUERY_INFORMATION).ok()?;
+    let prio = unsafe { GetPriorityClass(h.0) };
+    let mut memp = MEMORY_PRIORITY_NORMAL;
+    unsafe { GetProcessInformation(h.0, PROCESS_MEMORY_PRIORITY, (&mut memp as *mut u32).cast(), 4) };
+    (prio != 0).then_some((prio, memp))
+}
+
 #[derive(Default)]
 struct Tally {
     killed: u32,
@@ -290,7 +335,7 @@ fn starts_with_ci(s: &[u16], pre: &[u16]) -> bool {
 
 #[link(name = "user32")]
 unsafe extern "system" {
-    fn GetForegroundWindow() -> isize;
+    pub(crate) fn GetForegroundWindow() -> isize;
     fn GetShellWindow() -> isize;
     fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
     fn EnumWindows(cb: unsafe extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
@@ -304,7 +349,7 @@ const WM_CLOSE: u32 = 0x0010;
 const WAIT_OBJECT_0: u32 = 0;
 
 /// Pid owning a window (0 if none).
-fn window_pid(w: isize) -> u32 {
+pub(crate) fn window_pid(w: isize) -> u32 {
     let mut pid = 0u32;
     if w != 0 {
         unsafe { GetWindowThreadProcessId(w, &mut pid) };
@@ -313,7 +358,7 @@ fn window_pid(w: isize) -> u32 {
 }
 
 /// Visible, unowned top-level windows as (owner pid, window), sorted by pid.
-fn top_windows() -> Vec<(u32, isize)> {
+pub(crate) fn top_windows() -> Vec<(u32, isize)> {
     unsafe extern "system" fn add(w: isize, l: isize) -> i32 {
         // SAFETY: `l` is the &mut Vec passed to EnumWindows below, alive for the whole call.
         let v = unsafe { &mut *(l as *mut Vec<(u32, isize)>) };
@@ -328,7 +373,7 @@ fn top_windows() -> Vec<(u32, isize)> {
     v
 }
 
-fn has_window(wins: &[(u32, isize)], pid: u32) -> bool {
+pub(crate) fn has_window(wins: &[(u32, isize)], pid: u32) -> bool {
     wins.binary_search_by_key(&pid, |e| e.0).is_ok()
 }
 
@@ -510,28 +555,18 @@ pub fn apply(cfg: &Config, snap: &Snapshot, c: &Classifier, mode: Mode, base: (i
                     Err(e) => out.failed.push(format!("freeze {} ({}): {}", name(i), p.pid, e.text())),
                 }
             }
-            Act::Throttle => match open(p.pid, p.create, PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION) {
-                Ok(h) => {
-                    let prio = unsafe { GetPriorityClass(h.0) };
-                    let mut memp = MEMORY_PRIORITY_NORMAL;
-                    unsafe { GetProcessInformation(h.0, PROCESS_MEMORY_PRIORITY, (&mut memp as *mut u32).cast(), 4) };
-                    j.add(&["T", &p.pid.to_string(), &p.create.to_string(), &prio.to_string(), &memp.to_string(), &name(i)])?;
-                    let eco = PowerThrottling { version: 1, control: 1, state: 1 };
-                    let low = MEMORY_PRIORITY_LOW;
-                    let ok = unsafe {
-                        SetProcessInformation(h.0, PROCESS_POWER_THROTTLING, (&eco as *const PowerThrottling).cast(), 12) != 0
-                            && SetPriorityClass(h.0, BELOW_NORMAL_PRIORITY_CLASS) != 0
-                            && SetProcessInformation(h.0, PROCESS_MEMORY_PRIORITY, (&low as *const u32).cast(), 4) != 0
-                    };
-                    if ok {
-                        out.throttled += 1;
-                    } else {
-                        out.failed.push(format!("throttle {} ({}): error {}", name(i), p.pid, unsafe { GetLastError() }));
-                    }
+            Act::Throttle => {
+                // journal first: read the current priorities, record them, then change
+                let Some((prio, memp)) = priorities_of(p.pid, p.create) else {
+                    continue; // gone or unreadable: nothing to change
+                };
+                j.add(&["T", &p.pid.to_string(), &p.create.to_string(), &prio.to_string(), &memp.to_string(), &name(i)])?;
+                match throttle_pid(p.pid, p.create) {
+                    Ok(_) => out.throttled += 1,
+                    Err(OpenErr::Gone) => {}
+                    Err(e) => out.failed.push(format!("throttle {} ({}): {}", name(i), p.pid, e.text())),
                 }
-                Err(OpenErr::Gone) => {}
-                Err(e) => out.failed.push(format!("throttle {} ({}): {}", name(i), p.pid, e.text())),
-            },
+            }
             _ => {}
         }
     }
@@ -768,7 +803,9 @@ fn env_with(block: &[u16], name: &str, value: &str) -> Vec<u16> {
 /// Restarts each movable app on the iGPU: journal "I", close or kill the app's own
 /// processes, wait for it to exit, start it again pointed at the iGPU, then journal "i"
 /// (done) so `restore` won't start it again if you close it later. Returns the exe names.
-pub fn igpu_restart(cfg: &Config, snap: &Snapshot, c: &Classifier, moves: &[Move], luid: Luid) -> Result<Vec<String>, String> {
+pub fn igpu_restart(
+    cfg: &Config, snap: &Snapshot, c: &Classifier, moves: &[Move], luid: Luid, report: &mut Vec<String>,
+) -> Result<Vec<String>, String> {
     let t = &snap.t;
     let wins = top_windows();
     let sw = luid_switch(luid);
@@ -794,8 +831,8 @@ pub fn igpu_restart(cfg: &Config, snap: &Snapshot, c: &Classifier, moves: &[Move
         // Non-Chromium apps move through the Windows preference instead.
         if m.via == Via::Plain {
             match crate::offload::ensure(&exe) {
-                Ok(true) => {}
-                Ok(false) => {
+                Ok(crate::offload::Ensured::Set | crate::offload::Ensured::Already) => {}
+                Ok(crate::offload::Ensured::UserChoice) => {
                     out.failed.push(format!("restart {name}: you chose another GPU for it in Windows settings; left alone"));
                     continue;
                 }
@@ -815,14 +852,14 @@ pub fn igpu_restart(cfg: &Config, snap: &Snapshot, c: &Classifier, moves: &[Move
         match launch(&exe, &line, snap, env) {
             Ok(new) => {
                 j.add(&["i", &pid, &create])?;
-                println!("iGPU      {name}: restarted as pid {new} (held {} MB on the discrete GPU)", m.dgpu >> 20);
+                report.push(format!("iGPU      {name}: restarted as pid {new} (held {} MB on the discrete GPU)", m.dgpu >> 20));
                 done.push(name);
             }
             Err(e) => out.failed.push(format!("restart {name}: {e} (restore starts it again)")),
         }
     }
     for f in &out.failed {
-        println!("  failed: {f}");
+        report.push(format!("  failed: {f}"));
     }
     Ok(done)
 }
@@ -846,17 +883,8 @@ fn resume(f: &[&str]) -> Result<String, String> {
 fn unthrottle(f: &[&str]) -> Result<String, String> {
     let (pid, create, prio, memp): (u32, i64, u32, u32) = (num(f, 1)?, num(f, 2)?, num(f, 3)?, num(f, 4)?);
     let name = f.get(5).copied().unwrap_or("?");
-    match open(pid, create, PROCESS_SET_INFORMATION) {
-        Ok(h) => {
-            let prio = if prio == 0 { NORMAL_PRIORITY_CLASS } else { prio };
-            let auto = PowerThrottling { version: 1, control: 0, state: 0 }; // hand EcoQoS back to Windows
-            let ok = unsafe {
-                SetProcessInformation(h.0, PROCESS_POWER_THROTTLING, (&auto as *const PowerThrottling).cast(), 12) != 0
-                    && SetPriorityClass(h.0, prio) != 0
-                    && SetProcessInformation(h.0, PROCESS_MEMORY_PRIORITY, (&memp as *const u32).cast(), 4) != 0
-            };
-            if ok { Ok(format!("restored  {name}")) } else { Err(format!("unthrottle {name}: error {}", unsafe { GetLastError() })) }
-        }
+    match unthrottle_pid(pid, create, prio, memp) {
+        Ok(()) => Ok(format!("restored  {name}")),
         Err(OpenErr::Gone) => Ok(format!("gone      {name} (closed while throttled)")),
         Err(e) => Err(format!("unthrottle {name}: {}", e.text())),
     }
@@ -881,7 +909,22 @@ fn relaunch(f: &[&str], snap: &Snapshot) -> Result<String, String> {
 /// Starts an app as the desktop user: explorer.exe is the parent, so the new process gets
 /// the shell's token and environment, never ours (which may be elevated later). `set` adds
 /// one variable to that environment.
-fn launch(exe: &str, cmd: &str, snap: &Snapshot, set: Option<(&str, &str)>) -> Result<u32, String> {
+pub(crate) fn launch(exe: &str, cmd: &str, snap: &Snapshot, set: Option<(&str, &str)>) -> Result<u32, String> {
+    spawn(exe, cmd, snap, set, None, false)
+}
+
+/// Like `launch`, then waits up to `ms` for the child and returns its exit code.
+pub(crate) fn launch_wait(exe: &str, cmd: &str, snap: &Snapshot, ms: u32) -> Result<u32, String> {
+    let mut code = STILL_ACTIVE;
+    // the point is to leave our process tree, so never fall back to a plain child
+    spawn(exe, cmd, snap, None, Some((ms, &mut code)), true)?;
+    if code == STILL_ACTIVE { Err(format!("{exe} still running after {} s", ms / 1000)) } else { Ok(code) }
+}
+
+fn spawn(
+    exe: &str, cmd: &str, snap: &Snapshot, set: Option<(&str, &str)>, wait: Option<(u32, &mut u32)>,
+    need_shell_parent: bool,
+) -> Result<u32, String> {
     let app = wide(exe);
     let line = if cmd.is_empty() { format!("\"{exe}\"") } else { cmd.to_string() };
     let mut cmdw = wide(&line);
@@ -895,6 +938,9 @@ fn launch(exe: &str, cmd: &str, snap: &Snapshot, set: Option<(&str, &str)>) -> R
         .map(|i| snap.t.procs[i]);
     let parent = shell.and_then(|p| open(p.pid, p.create, PROCESS_CREATE_PROCESS).ok());
     let parent_handle: Handle = parent.as_ref().map_or(0, |h| h.0);
+    if need_shell_parent && parent_handle == 0 {
+        return Err("the desktop shell (explorer.exe) can't be opened as parent".into());
+    }
 
     let mut env: *mut c_void = null_mut();
     if parent_handle != 0 {
@@ -970,6 +1016,12 @@ fn launch(exe: &str, cmd: &str, snap: &Snapshot, set: Option<(&str, &str)>) -> R
     }
     if ok == 0 {
         return Err(format!("start {exe}: error {err}"));
+    }
+    if let Some((ms, code)) = wait {
+        unsafe {
+            WaitForSingleObject(pi.process, ms);
+            GetExitCodeProcess(pi.process, code);
+        }
     }
     unsafe {
         CloseHandle(pi.thread);
