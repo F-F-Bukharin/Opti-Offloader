@@ -1,0 +1,17 @@
+[package]
+name = "kill-optimizer"
+version = "0.1.0"
+edition = "2024"
+description = "Culls background apps while you game or run local AI, then puts them back."
+publish = false
+
+# No dependencies: the ~15 Windows functions used are declared by hand in src/sys.rs,
+# src/gpu.rs and src/offload.rs. Add windows-sys only when the tray UI needs many structs.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,209 @@
+# Kill-Optimizer: plan and research
+
+2026-12-06. Status: **real actions work from the CLI** (`plan <mode> --apply`, `restore`, plus `plan`, `top`, `offload`), including restarting background apps onto the iGPU. Not built yet: watcher, tray UI, hotkeys, elevated install. Toolchain: rustc/cargo 1.100.1, stable-x86_64-pc-windows-msvc. Other docs: `PRODUCT.md` (product context), `.impeccable/surfaces/src-ui-rs.md` (UI guidelines), `config.txt` (rules).
+
+Goal: a tiny Rust tool for Windows 11 that culls non-essential background apps while you game or run local AI, then puts everything back. It has three modes: **passive**, **normal** and **aggressive**.
+
+## Decisions (yours)
+
+| Topic | Choice |
+|---|---|
+| Cull action | **Hybrid.** Kill pure bloat. Freeze and page out apps whose state you want back. Throttle the keepers (EcoQoS plus low priority). Restore everything when the session ends. |
+| Trigger | **Auto plus hotkey.** A tiny watcher detects games and LM Studio, culls, and restores on exit. A hotkey or CLI switches mode or overrides. |
+| Protected in AI sessions | **LM Studio (Bionic.exe)** and **Claude plus every child it spawned** (MCP servers, bun/claude-mem). Protection follows the process tree, not names. |
+| Admin | **One-time install.** One UAC click creates an elevated scheduled task. After that, sessions start with no UAC prompt. |
+| UI | **Tray icon plus a small flyout** (3 modes, Restore all, freed RAM/VRAM, culled-app list). Right-click gives a native menu. No other windows; rules stay in `config.txt`. |
+| Feedback | **Icon only.** The mode shows on the tray icon, details in its tooltip. No toasts. |
+| Look | **Claude × Windows.** Fluent 2 structure (flyout geometry, native controls, Segoe UI, light/dark following Windows) with Claude's material (warm neutrals, one clay accent, the result told in a serif sentence). Sources: `Faculdade/Design Templates/claude` and `/microsoft-fluent`. Sketch: `.impeccable/mocks/claude-windows.png`. |
+| Rule defaults (open questions settled) | Claude desktop kept in normal, frozen in aggressive game sessions. NZXT CAM throttled in normal, killed only in aggressive. NVIDIA Broadcast kept in normal. Zen throttled in normal (tabs and audio keep playing), frozen in aggressive. Hotkeys Ctrl+Alt+F9 cycles modes, Ctrl+Alt+F12 restores. |
+| iGPU offload | **Yes.** Background apps go to the AMD iGPU so the 5080 is left to games and AI. When a session starts, `[igpu]` apps still on the 5080 are restarted on the iGPU: Chromium/Electron apps with `--use-adapter-luid`, Zen through the Windows preference. `kill-optimizer offload` keeps the Windows preference applied after app updates. |
+
+## What runs on this PC (snapshot 2026-12-06), with the proposed default per mode
+
+Defaults below are mine. Edit them in the config once it exists. Legend: **K** kill, **F** freeze + page out, **T** throttle (EcoQoS + idle priority), **-** leave alone.
+
+| Process (exe) | What it is | RAM | Passive | Normal | Aggressive |
+|---|---|---|---|---|---|
+| copilotapp, copilotapphost | Copilot | ~400 MB | K | K | K |
+| WidgetBoard, MicrosoftStartFeedProvider | Widgets / Start feed | ~75 MB | K | K | K |
+| CrossDeviceResume | Phone Link resume | 49 MB | K | K | K |
+| esrv, esrv_svc | Intel System Usage Report (telemetry) | ~270 MB | K | K | K |
+| DSAService, DSAUpdateService | Intel Driver & Support Assistant | ~160 MB | K | K | K |
+| msedge (background, no window) | Edge background | 256 MB | K | K | K |
+| Hydra | Hydra launcher | 589 MB | - | K | K |
+| CurseForge, Curse.Agent.Host | CurseForge | ~915 MB | - | K | K |
+| bun (claude-mem worker + chroma) | Claude memory | ~170 MB+ | - | K (game only) | K (game only) |
+| EpicGamesLauncher | Epic | 126 MB | - | K (unless an Epic game) | K |
+| RiotClientServices | Riot client | 90 MB | - | K (unless a Riot game) | K (unless a Riot game) |
+| XboxPcAppFT, gamingservices | Xbox app | ~100 MB | - | K (unless a Game Pass game) | K |
+| RadeonSoftware (AMD host) | AMD Software | 55 MB | - | K | K |
+| SignalRgb + QtWebEngineProcess | RGB | ~400 MB | - | T | K |
+| zen | Zen browser | up to 4.4 GB | - | T | F |
+| Claude | Claude desktop (game sessions) | 1.5-3.3 GB | - | - | F (never in AI sessions) |
+| steamwebhelper | Steam UI | ~1 GB | - | T | K (steam.exe stays) |
+| Discord | Discord | 700 MB | - | T | K |
+| wallpaper64, webwallpaper64 | Wallpaper Engine | ~920 MB | - | T | K |
+| NVIDIA Broadcast | Mic/cam noise removal | 676 MB | - | - | K |
+| NZXT CAM, cam_helper | Cooler/fans | ~550 MB | - | T | K (warn: fan curve falls back to the hardware default) |
+| Services WSearch, SysMain, DiagTrack | Indexer, prefetch, telemetry | - | - | stop | stop |
+| Bionic | **LM Studio** | 2.8 GB | protected in AI sessions; F in aggressive game sessions | | |
+
+**Never touch (hard denylist + path check):** System, smss, csrss, wininit, winlogon, services, lsass, svchost (except named services), dwm, explorer, sihost, ctfmon, fontdrvhost, RuntimeBroker, conhost, Registry, Memory Compression, Secure System, MsMpEng (Defender), audiodg + audio services, Realtek (RtkAudUService64), nvcontainer, NVDisplay.Container, **anti-cheat** (vgc, vgk, vgtray, EasyAntiCheat, BEService, FACEIT), the game itself and its launcher, and any protected (PPL) process.
+
+## Research findings (condensed)
+
+- **Measured evidence for "game boosters" barely exists.** The one controlled test found (GHacks 2015, Razer Cortex, 3DMark Fire Strike) was 3072 with the booster vs 3074 without, so no effect. Every other FPS claim is anecdote. So the tool must **measure its own effect**: free RAM, free VRAM, and frame times (PresentMon) before and after.
+- **Clear win: freeing committed RAM and VRAM for local LLMs.** Killing browsers and Electron apps returns private bytes, and VRAM is released when GPU apps close. A frozen app keeps its VRAM, so for AI sessions kill instead of freezing where VRAM matters.
+- **Probable win for gaming: fewer background CPU wakeups** (frame-time spikes). This comes from EcoQoS plus idle priority (Process Lasso ProBalance style), stopping indexer and telemetry services, and a high-performance power plan if one isn't active. Unverified, so A/B test it.
+- **Skip:** "RAM cleaning" loops (working-set trims fault straight back in and can cause stutter). Never purge the standby list while a model is loaded, because LM Studio mmaps models and a purge forces a re-read from disk.
+- **Freeze caveats:** a suspended app drops its network sessions (Discord voice would die) and blocks anything waiting on its RPC or locks. Never freeze Discord, launchers with watchdogs, packaged (UWP) apps, or audio/RGB/overlay helpers.
+- **Anti-cheat:** never open a handle to the game or an anti-cheat process, never inject, and never change their priority or affinity. Open other processes with minimal rights only (PROCESS_TERMINATE, PROCESS_SUSPEND_RESUME, PROCESS_SET_INFORMATION).
+
+Sources (from the research agents): bitsum.com ProBalance and gaming docs, ghacks.net (2015 booster test; ISLC), techrepublic/windowslatest (EcoQoS), ntdoc.m417z.com (NtSuspendProcess), Discord voice docs, battleye.com FAQ, Microsoft Learn (process access rights, SetProcessInformation).
+
+## Technical design
+
+- **Dependencies: none so far.** The ~20 Windows functions in use (ntdll, kernel32, pdh, advapi32) are declared by hand in `src/sys.rs`, `src/gpu.rs` and `src/offload.rs`. Add `windows-sys` (default-features off, only the needed namespaces) when the tray UI brings many structs. No serde or toml: `config.txt` is parsed line by line.
+- **Game detection without handles:** paths come from `NtQuerySystemInformation(SystemProcessIdInformation = 88)`, which needs no process handle, so anti-cheat never sees one. Launcher folders are listed under `[not-games]`.
+- **VRAM per app:** the PDH counters Task Manager uses (`GPU Process Memory`, `GPU Adapter Memory`). The discrete GPU is the adapter with the most dedicated memory in use.
+- **Snapshot:** one `NtQuerySystemInformation(SystemProcessInformation = 5)` call into **one reused buffer**. On STATUS_INFO_LENGTH_MISMATCH, grow the buffer and retry. Copy into a flat, reused `Vec<Proc>` {pid, ppid, create_time, cpu_time, private_bytes, ws}. Compare names on the u16 slice in place, with no String per process. Look up the full path (QueryFullProcessImageNameW with PROCESS_QUERY_LIMITED_INFORMATION) only for candidates. Identity is `(pid, CreateTime)`, which guards against pid reuse.
+- **Protection by ancestry:** the claude.exe tree, the Bionic tree, the game tree and anti-cheat are marked protected before any rule runs. A child counts only if its create time is later than its parent's.
+- **Actions:**
+  - Kill the tree, children first: TerminateProcess.
+  - Freeze: NtSuspendProcess, then one EmptyWorkingSet.
+  - Throttle: SetProcessInformation(ProcessPowerThrottling = 4, {Version 1, Control 1, State 1}) + IDLE/BELOW_NORMAL priority + low memory priority.
+  - Services: OpenSCManagerW / ControlService / StartServiceW.
+- **Watcher:** a message-only window, with `SetTimer` polling the snapshot every 4 s (10 s when idle). It matches game exes under the Steam, Epic and Riot library paths, plus Bionic, plus an optional foreground-fullscreen check. `GetMessageW` blocks, so the idle cost is ~0. The hotkey uses RegisterHotKey. The tray icon uses Shell_NotifyIconW and re-adds itself on the TaskbarCreated message.
+- **Elevation:** run `schtasks /Create /TN KillOptimizer /RL HIGHEST ...` once. The normal CLI triggers it with `schtasks /Run`. The elevated side accepts only an action allowlist, never paths or commands, from the request file.
+- **Restore journal on disk:** each entry stores (pid, create time, action, previous priority/QoS, command line via NtQueryInformationProcess class 60, cwd). Run resume-all on session end, on Ctrl+C or WM_ENDSESSION, and on startup if a stale journal is found, so a crash never leaves apps frozen. Relaunch killed apps **un-elevated** (through the shell's token), never with our admin token.
+
+## Budgets (targets, not yet measured)
+
+- Watcher at idle: < 0.1% of one core, < 5 MB private memory. Snapshot ~1-3 ms per poll (estimate, measure it). Binary < 500 KB.
+- Effect, measured per mode: free RAM, free VRAM (DXGI QueryVideoMemoryInfo), and frame time mean/p99 in one game. Ask before benchmarking, never while you're playing.
+
+## Measured on this PC (2026-12-06, afternoon, LM Studio model loaded)
+
+- **VRAM on the RTX 5080:** 15.0 of 16 GB in use. The model server (llama-server) held 12.7 GB and spilled 1.7 GB into shared memory. Everything else held ~2.4 GB, led by dwm (2.1-2.4 GB per-process). Each other app held under 0.35 GB. Per-app numbers add up to more than the adapter total, because shared surfaces count in every process that uses them.
+- **The 8.6 GB seen before the model loaded** was not visible anymore when checked. LM Studio opened at 13:19, the current model server at 13:26. `kill-optimizer top vram` shows it next time.
+- **Wallpaper Engine on the iGPU:** 5080 dedicated VRAM fell 42 MB on the first try and 133 MB on the second (15,070 → 14,937 MB). The iGPU then ran at 84% 3D load. Wallpaper Engine used 0.0% of the 5080's 3D engine while idle. 14 apps now have the iGPU preference (list in `igpu-offload.txt`); the others switch at their next launch, not measured yet.
+  - **Explained the same evening:** this test launched WE from inside Claude's process tree, which saw the preference. Apps started at login never did, because the preference was only in Claude's private registry copy. See "iGPU offload, built" below.
+- **Dry-run build:** binary 250,368 bytes, zero dependencies, 7/7 tests pass. Snapshot of ~430 processes: first call 8.0 ms, then warm mean 5.2-6.2 ms, worst 7.4-8.3 ms (20 runs). That is above the 1-3 ms estimate. Game scan 0.3 ms, rules 0.07 ms.
+- **Estimated frees (private bytes of what would be killed, not yet measured after a real kill):** normal ~1.8 GB RAM / 0.13 GB VRAM; aggressive ~7.9 GB RAM / 0.6 GB VRAM.
+
+## Live action tests (2026-12-06, only Notepad and CurseForge, config `tests/notepad-curseforge.txt`)
+
+| Test | Result |
+|---|---|
+| Throttle Notepad (passive) | Priority Normal → BelowNormal, EcoQoS and low memory priority set; restore put it back to Normal. Pass. |
+| Freeze Notepad (normal) | 38 of 38 threads suspended, working set paged out to 0 MB; restore resumed all threads, window responding. Pass. |
+| Kill CurseForge (normal) | 9 processes killed, tree first. Measured 1.5 s later: available RAM +363 MB, committed −946 MB, GPU dedicated −56 MB. Restore relaunched it with its original `--minimized` flag, parent explorer.exe. Pass. |
+| Kill Notepad (aggressive) | Killed, then relaunched by restore from its WindowsApps path (packaged app), parent explorer.exe. Pass. |
+| Journal | Written before each change, deleted after a full restore. |
+
+How it works: the journal lives at `%LOCALAPPDATA%\Kill-Optimizer\journal.txt`. `--apply` restores any previous session first. Killed apps are relaunched with explorer.exe as their parent, so they get the desktop user's token and environment, even once the tool runs elevated. Throttle uses below-normal priority, not idle, so Discord voice keeps up when a game loads the CPU. Measurement noise on "available RAM" is about ±50 MB (a throttle-only run showed +54 MB).
+
+**Not tested yet:** stopping services (needs admin, so it waits for the install step) and real modes with the full `config.txt`. Both only with your OK, never while you play.
+
+## iGPU offload, built (2026-12-06 evening)
+
+Asked for: "turning the optimizer on moves most background tasks, browser included, to the iGPU". You said every MB counts: twenty apps at 40 MB each is 800 MB. Games and Bionic/LM Studio always keep the 5080.
+
+### Root cause: the preferences were never in the real registry
+- Claude Desktop is a packaged (MSIX) app. Everything started from inside it, this tool included when Claude runs it, writes HKCU into **Claude's private registry copy**.
+- The 14 `GpuPreference=1` entries written this morning existed only there. A `reg query` launched from outside showed none of them.
+- So every app started at login (by Explorer) saw no preference and took the 5080. Apps started from Claude's tree saw them and went to the iGPU. That is why the preference looked "ignored" by Chromium and Wallpaper Engine.
+- Proven with CurseForge, same exe, no switch:
+  - from Claude's tree: iGPU;
+  - from Claude's tree with its preference removed: 5080;
+  - from WMI or Explorer: 5080.
+- **Fix:**
+  - `offload` was re-run from outside Claude's tree (through WMI). The real registry now holds 15 preferences.
+  - `offload` now refuses to run inside a packaged app's process tree and says why.
+  - `plan` prints a note when it runs there.
+- Bionic.exe came off the offload list. A Vulkan llama backend would follow the preference onto the iGPU, and AI apps get the 5080.
+
+### What moves an app (measured)
+| App kind | How | Result |
+|---|---|---|
+| Chromium/Electron/CEF (Discord, CurseForge, Hydra) | The Windows preference (real registry) works. On restart the tool also adds Chromium's `--use-adapter-luid=<high>,<low>` right after the exe; it is forwarded to the GPU process and doesn't depend on the registry. The LUID changes every boot and is read through DXGI `EnumAdapterByGpuPreference(MINIMUM_POWER)`. | Discord: 197 → 27 MB on the 5080, 6 → 129 MB on the iGPU. CurseForge: 67 → 18 MB on the 5080. |
+| Firefox/Zen | The Windows preference, plain restart. The tool closes its single window cleanly (WM_CLOSE): `browser.startup.page = 3` reopens the session and no crash is counted. | 772 → 27 MB on the 5080, 0 → 740 MB on the iGPU. **The whole 5080 fell 550 MB** (adapter total 25 s later). |
+| Qt WebEngine (Radeon Software, SignalRGB) | The switch through `QTWEBENGINE_CHROMIUM_FLAGS` in the relaunched app's environment. | Radeon: 61 → 13 MB on the 5080, 38 MB on the iGPU. SignalRGB: unchanged (19 MB); its Qt Quick view picks its adapter itself. Removed from `[igpu]` so it isn't restarted every session. Next: try `QT_D3D_ADAPTER_INDEX`. |
+| Wallpaper Engine | The Windows preference. Its CEF part takes Chromium flags through `cefcommandline` in its config.json. That worked (CEF GPU 139 → 73 MB on the 5080) but was **reverted**: the LUID dies at reboot, and a dead LUID may drop it to software rendering. | Now 115 MB on the 5080, 225 MB on the iGPU (it was 540 MB on the 5080). Open issue: started by Explorer or WMI right after several forced kills, it hung at startup (17 MB, no CPU). From a shell it started fine. Re-check after a reboot. |
+| Steam UI | The Windows preference (steam.exe and steamwebhelper). Steam passes no custom switches. Tested CPU rendering: `-cef-disable-gpu` freed ~82 MB at 2.15x idle CPU, `-cef-disable-gpu-compositing` ~82 MB at 1.38x, `-cef-use-vulkan` made it worse. Not applied. | 13 MB on the 5080, 50 MB on the iGPU after a Steam restart. |
+
+A moved app keeps about 20-30 MB of presentation surfaces on the GPU that drives the monitor (more while its window is visible). So an app counts as moved when it holds more on the iGPU than on the 5080, and a session never restarts it twice.
+
+### Built
+- New `[igpu]` section in `config.txt`, with a flag per app: none = Chromium switch, `qt` = switch via `QTWEBENGINE_CHROMIUM_FLAGS`, `noswitch` = Windows preference only. Claude is left out on purpose: this tool may run inside it.
+- `plan ... --apply` restarts `[igpu]` apps still on the 5080 before the mode runs:
+  1. journal `I`;
+  2. open the app's top process first, and touch nothing if that fails;
+  3. clean close (single-window non-Chromium apps) or terminate;
+  4. wait for the real exit;
+  5. relaunch with explorer.exe as parent (the shell found by `GetShellWindow`);
+  6. journal `i` (done), so `restore` won't start an app you closed yourself later;
+  7. wait up to 10 s for its GPU process;
+  8. re-plan on the new processes, so the mode's throttle and freeze still apply;
+  9. print a `check` line per app saying which GPU it landed on.
+- `--no-igpu` turns this off.
+- A restart kills **only the app's own processes**: its exe name, or images inside its install folder. It never touches:
+  - protected processes (games, AI apps, their launchers and children);
+  - another app with its own rule (Zen opened from a Discord link);
+  - a program with its own window (Notepad opened from a download).
+  
+  Mode kills skip those too.
+- A restart drops one-shot arguments: everything after `--`, `scheme://` links, and `-osint`/`-url <link>`. Restarting never reopens the link an app was started with.
+- An app is skipped while it is protected, killed by the mode, already on the iGPU, started with the current switch and still on the 5080 (so it ignores the switch), in a call (Windows shows its microphone or camera in use), or owning the foreground window.
+- `top vram` has an iGPU column. `gpu::read` picks the discrete GPU as the busiest adapter that isn't DXGI's low-power one, so moving apps can't make the iGPU look discrete.
+- An independent Opus review found 10 issues. All are fixed except the elevation case (below):
+  - switch placement;
+  - one-shot arguments replayed on restart;
+  - restart loop;
+  - unchecked exit wait;
+  - half-killed apps;
+  - restore relaunching apps closed on purpose;
+  - adapter pick;
+  - Firefox crash counting;
+  - PDH status 1;
+  - Explorer choice.
+- Binary 342 KB (was 296), zero dependencies, 13/13 tests.
+
+### Where the 5080's VRAM is now (AI session, llama-server loaded)
+- llama-server 11.6 GB, plus 2.76 GB spilled into shared memory.
+- **LM Studio speech-to-text (Voxtral Realtime 4B, CUDA):**
+  - It took 5.8 GB at app start, because `voice.autoLoadModel = true` (`~\.lmstudio\apps\bionic\.internal\settings.json`).
+  - It was resident when the LLM loaded, which is why the LLM spilled. Windows has since paged most of it out (927 MB resident).
+  - **Your setting:** turn off auto-load of the voice model in LM Studio, then reload the model. Expected: the spill goes away. Tokens/s not measured.
+- Windows shell ~2 GB (dwm 1.65 GB, explorer 130, csrss 94, input/start/search/lock hosts ~100): fixed while the monitor is on the 5080.
+- Left on the 5080 by background apps: Claude 111 MB (moves at its next start, preference now real), Discord 27-91 MB (presentation; grows while its window is open), Wallpaper Engine 115, SignalRGB 19, WebView2 20 (Windows Search; moves at its next start), Copilot 52 (killed by every mode).
+
+### Monitor on the iGPU (frees the shell's ~2 GB): not recommended for gaming
+- The board (ASUS ROG STRIX B850-A) has DP 1.4, which should carry 1440p at 240 Hz (inferred from the bandwidth; ASUS doesn't list it). Its HDMI is capped at 4K60.
+- Costs:
+  - G-Sync would no longer control the panel.
+  - Reflex may not apply.
+  - Every frame takes an extra cross-GPU copy. Microsoft's own figures for that copy path are about 16% FPS and 27% display latency.
+  
+  None of these costs has been measured by an independent reviewer.
+- Possibly worth it on days with only LLM work. A/B test it with PresentMon before deciding.
+
+### Open items
+- **Elevation:** relaunching with Explorer as parent gives apps the desktop user's token. A future elevated install still needs the real registry, which a normal-terminal or Task Scheduler run provides.
+- SignalRGB's Qt Quick adapter (`QT_D3D_ADAPTER_INDEX`).
+- Wallpaper Engine startup when launched by Explorer: check after a reboot.
+- Confirm after a reboot that login-started apps land on the iGPU on their own.
+
+## Next steps
+
+1. **Watcher cost:** at 5-6 ms per snapshot, polling every 4 s costs ~0.15% of one core, over the < 0.1% budget. Drive it by events instead: `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` for games (zero cost while idle), plus a slow 15-30 s poll for LM Studio's model server. Measure before and after.
+2. ~~Real actions behind `--apply` and `restore`~~ done (see above).
+3. Tray icon, flyout and hotkeys per `.impeccable/surfaces/src-ui-rs.md`, then the impeccable finish review and DESIGN.md.
+4. One-time install (elevated scheduled task).
+5. Measure the effect: free RAM/VRAM before and after each mode, plus LLM tokens/s with and without the spill. Ask before benchmarking.
+6. Try separately: LM Studio KV-cache at Q8 may remove the 1.7 GB spill. That is a quality/speed trade, so measure tokens/s and quality before deciding.
+7. Repository: https://github.com/F-F-Bukharin/Opti-Offloader
+
+## Open questions
+
+- None blocking.

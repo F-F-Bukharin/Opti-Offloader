@@ -1,0 +1,5 @@
+# Live test config: touches only Notepad and CurseForge.
+# passive = throttle Notepad, normal = freeze Notepad + kill CurseForge, aggressive = kill both.
+[apps]
+T F K   notepad.exe
+- K K   CurseForge.exe

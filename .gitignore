@@ -1,0 +1,7 @@
+/target
+# machine-specific: this PC's exe paths given the iGPU preference
+igpu-offload.txt
+# impeccable tool caches
+.impeccable/hook.cache.json
+.impeccable/questions/*.log
+.impeccable/questions/*.state.json

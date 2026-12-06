@@ -1,0 +1,156 @@
+# Kill-Optimizer rules. Lines starting with # are comments. Names are case-insensitive.
+#
+# [apps]  passive normal aggressive  [flags]  exe name
+#   K = kill (whole tree, children first)   F = freeze + page out
+#   T = throttle (EcoQoS + below-normal priority + low memory priority)   - = leave alone
+# Flags:
+#   game / ai   the rule only applies in that kind of session
+#   norestart   `restore` does not relaunch it (bloat, or a helper its parent app restarts)
+
+[apps]
+K K K norestart  copilotapp.exe
+K K K norestart  copilotapphost.exe
+K K K norestart  Widgets.exe
+K K K norestart  WidgetBoard.exe
+K K K norestart  MicrosoftStartFeedProvider.exe
+K K K norestart  CrossDeviceResume.exe
+K K K norestart  esrv.exe
+K K K norestart  esrv_svc.exe
+K K K norestart  DSAService.exe
+K K K norestart  DSAUpdateService.exe
+K K K norestart  msedge.exe
+- K K            Hydra.exe
+- K K            CurseForge.exe
+- K K norestart  Curse.Agent.Host.exe
+- K K game norestart  bun.exe
+- K K            EpicGamesLauncher.exe
+- K K            RiotClientServices.exe
+- K K norestart  XboxPcApp.exe
+- K K norestart  XboxPcAppFT.exe
+- K K norestart  RadeonSoftware.exe
+- K K norestart  wallpaperui.exe
+- T K            SignalRgb.exe
+- T F            zen.exe
+- - F game       Claude.exe
+- T K norestart  steamwebhelper.exe
+- T K            Discord.exe
+- T K            wallpaper64.exe
+- T K norestart  webwallpaper64.exe
+- - K            NVIDIA Broadcast.exe
+- T K            NZXT CAM.exe
+- T K norestart  cam_helper.exe
+
+# [services]  passive normal aggressive  name      S = stop (restore starts it again), - = leave
+[services]
+- S S   WSearch
+- S S   SysMain
+- S S   DiagTrack
+
+# Never touched, in any mode.
+[protect]
+System
+Registry
+Memory Compression
+Secure System
+smss.exe
+csrss.exe
+wininit.exe
+winlogon.exe
+services.exe
+lsass.exe
+svchost.exe
+dwm.exe
+explorer.exe
+sihost.exe
+ctfmon.exe
+fontdrvhost.exe
+RuntimeBroker.exe
+conhost.exe
+dllhost.exe
+WmiPrvSE.exe
+Taskmgr.exe
+ShellExperienceHost.exe
+StartMenuExperienceHost.exe
+TextInputHost.exe
+SecurityHealthService.exe
+MsMpEng.exe
+NisSrv.exe
+audiodg.exe
+RtkAudUService64.exe
+nvcontainer.exe
+NVDisplay.Container.exe
+vgc.exe
+vgtray.exe
+EasyAntiCheat.exe
+EasyAntiCheat_EOS.exe
+BEService.exe
+FACEIT.exe
+FACEITService.exe
+
+# Local AI apps: one of these running starts an AI session. They and everything they started are protected.
+[ai]
+Bionic.exe
+LM Studio.exe
+llama-server.exe
+
+# Also protected, with everything they started, during an AI session (they don't start one).
+[ai-protect]
+claude.exe
+
+# A running exe whose path contains one of these is a game (it, its children and its launcher are protected).
+[game-paths]
+\steamapps\common\
+\Epic Games\
+\Riot Games\
+\XboxGames\
+\Itch Games\
+\Games\
+
+# Not games, even under a game path (names, or path fragments with a backslash).
+[not-games]
+\wallpaper_engine\
+\Riot Games\Riot Client\
+\Epic Games\Launcher\
+\Epic Games\Epic Online Services\
+\steamapps\common\Steamworks Shared\
+UnityCrashHandler64.exe
+CrashReportClient.exe
+
+# Restarted on the iGPU when a session starts, if they hold 16 MB or more on the discrete GPU
+# and less on the iGPU. Skipped while protected, killed by the mode, in a call (mic/camera in
+# use) or in the foreground. A restart kills only the app's own processes (same exe or inside
+# its install folder), never another app started from it.
+#   (no flag)  Chromium/Electron/CEF: restarted with Chromium's --use-adapter-luid=<iGPU>
+#   qt         Chromium inside Qt WebEngine: the same switch via QTWEBENGINE_CHROMIUM_FLAGS
+#   noswitch   not Chromium (Firefox/Zen): relies on the Windows per-app GPU preference
+# Not here on purpose: Claude.exe (this tool may run inside it); Wallpaper Engine and Steam
+# (their [offload] preference moves them at their next start; restarting them mid-session
+# is not worth it). Never games or AI apps.
+[igpu]
+Discord.exe
+CurseForge.exe
+Hydra.exe
+noswitch zen.exe
+qt RadeonSoftware.exe
+# SignalRgb.exe: its Qt Quick view picks its own adapter; the switch didn't move it (19 MB)
+
+# `kill-optimizer offload` moves these to the iGPU (applies at each app's next launch).
+# Never list games or local-AI apps (Bionic/LM Studio): they get the discrete GPU, always.
+# Run it from a normal terminal: inside a packaged app's process tree (e.g. Claude Desktop)
+# Windows redirects the registry writes into that app's private copy, where nothing sees them.
+[offload]
+steam.exe
+RadeonSoftware.exe
+Hydra.exe
+wallpaper64.exe
+webwallpaper64.exe
+wallpaperui.exe
+Discord.exe
+zen.exe
+steamwebhelper.exe
+Claude.exe
+msedgewebview2.exe
+SignalRgb.exe
+QtWebEngineProcess.exe
+NZXT CAM.exe
+CurseForge.exe

@@ -1,0 +1,35 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "low-contrast",
+        "value": "*",
+        "files": [
+          ".impeccable/mocks/decision/model-pick.html"
+        ],
+        "createdAt": "2026-12-06T16:54:57.483Z",
+        "reason": "agent: active label sits on the #d9d5cc slider knob overlay the detector cannot see; real contrast ~11:1"
+      },
+      {
+        "rule": "cramped-padding",
+        "value": "*",
+        "files": [
+          ".impeccable/mocks/claude-windows.html"
+        ],
+        "createdAt": "2026-12-06T17:03:08.972Z",
+        "reason": "agent: flagged nodes are a segmented control whose children are its own 32px buttons, and full-width hairline row dividers with 6px above and below the text; render checked at 2x, not a container inset"
+      },
+      {
+        "rule": "cramped-padding",
+        "value": "*",
+        "files": [
+          ".impeccable/mocks/decision/model-pick.html"
+        ],
+        "createdAt": "2026-12-06T17:03:09.082Z",
+        "reason": "agent: same segmented-switch pattern, and this decision sketch was not chosen (spent mock, never shipped)"
+      }
+    ]
+  }
+}
