@@ -14,7 +14,7 @@ Goal: a tiny Rust tool for Windows 11 that culls non-essential background apps w
 | Admin | **One-time install.** One UAC click creates an elevated scheduled task. After that, sessions start with no UAC prompt. |
 | UI | **Tray icon plus a small flyout** (3 modes, Restore all, freed RAM/VRAM, culled-app list). Right-click gives a native menu. No other windows; rules stay in `config.txt`. |
 | Feedback | **Icon only.** The mode shows on the tray icon, details in its tooltip. No toasts. |
-| Look | **Claude × Windows.** Fluent 2 structure (flyout geometry, native controls, Segoe UI, light/dark following Windows) with Claude's material (warm neutrals, one clay accent, the result told in a serif sentence). Sources: `Faculdade/Design Templates/claude` and `/microsoft-fluent`. Sketch: `.impeccable/mocks/claude-windows.png`. |
+| Look | **Claude Ã— Windows.** Fluent 2 structure (flyout geometry, native controls, Segoe UI, light/dark following Windows) with Claude's material (warm neutrals, one clay accent, the result told in a serif sentence). Sources: `Faculdade/Design Templates/claude` and `/microsoft-fluent`. Sketch: `.impeccable/mocks/claude-windows.png`. |
 | Rule defaults (open questions settled) | Claude desktop kept in normal, frozen in aggressive game sessions. NZXT CAM throttled in normal, killed only in aggressive. NVIDIA Broadcast kept in normal. Zen throttled in normal (tabs and audio keep playing), frozen in aggressive. Hotkeys Ctrl+Alt+F9 cycles modes, Ctrl+Alt+F12 restores. |
 | iGPU offload | **Yes.** Background apps go to the AMD iGPU so the 5080 is left to games and AI. When a session starts, `[igpu]` apps still on the 5080 are restarted on the iGPU: Chromium/Electron apps with `--use-adapter-luid`, Zen through the Windows preference. `kill-optimizer offload` keeps the Windows preference applied after app updates. |
 
@@ -86,7 +86,7 @@ Sources (from the research agents): bitsum.com ProBalance and gaming docs, ghack
 
 - **VRAM on the RTX 5080:** 15.0 of 16 GB in use. The model server (llama-server) held 12.7 GB and spilled 1.7 GB into shared memory. Everything else held ~2.4 GB, led by dwm (2.1-2.4 GB per-process). Each other app held under 0.35 GB. Per-app numbers add up to more than the adapter total, because shared surfaces count in every process that uses them.
 - **The 8.6 GB seen before the model loaded** was not visible anymore when checked. LM Studio opened at 13:19, the current model server at 13:26. `kill-optimizer top vram` shows it next time.
-- **Wallpaper Engine on the iGPU:** 5080 dedicated VRAM fell 42 MB on the first try and 133 MB on the second (15,070 → 14,937 MB). The iGPU then ran at 84% 3D load. Wallpaper Engine used 0.0% of the 5080's 3D engine while idle. 14 apps now have the iGPU preference (list in `igpu-offload.txt`); the others switch at their next launch, not measured yet.
+- **Wallpaper Engine on the iGPU:** 5080 dedicated VRAM fell 42 MB on the first try and 133 MB on the second (15,070 â†’ 14,937 MB). The iGPU then ran at 84% 3D load. Wallpaper Engine used 0.0% of the 5080's 3D engine while idle. 14 apps now have the iGPU preference (list in `igpu-offload.txt`); the others switch at their next launch, not measured yet.
   - **Explained the same evening:** this test launched WE from inside Claude's process tree, which saw the preference. Apps started at login never did, because the preference was only in Claude's private registry copy. See "iGPU offload, built" below.
 - **Dry-run build:** binary 250,368 bytes, zero dependencies, 7/7 tests pass. Snapshot of ~430 processes: first call 8.0 ms, then warm mean 5.2-6.2 ms, worst 7.4-8.3 ms (20 runs). That is above the 1-3 ms estimate. Game scan 0.3 ms, rules 0.07 ms.
 - **Estimated frees (private bytes of what would be killed, not yet measured after a real kill):** normal ~1.8 GB RAM / 0.13 GB VRAM; aggressive ~7.9 GB RAM / 0.6 GB VRAM.
@@ -95,13 +95,13 @@ Sources (from the research agents): bitsum.com ProBalance and gaming docs, ghack
 
 | Test | Result |
 |---|---|
-| Throttle Notepad (passive) | Priority Normal → BelowNormal, EcoQoS and low memory priority set; restore put it back to Normal. Pass. |
+| Throttle Notepad (passive) | Priority Normal â†’ BelowNormal, EcoQoS and low memory priority set; restore put it back to Normal. Pass. |
 | Freeze Notepad (normal) | 38 of 38 threads suspended, working set paged out to 0 MB; restore resumed all threads, window responding. Pass. |
-| Kill CurseForge (normal) | 9 processes killed, tree first. Measured 1.5 s later: available RAM +363 MB, committed −946 MB, GPU dedicated −56 MB. Restore relaunched it with its original `--minimized` flag, parent explorer.exe. Pass. |
+| Kill CurseForge (normal) | 9 processes killed, tree first. Measured 1.5 s later: available RAM +363 MB, committed âˆ’946 MB, GPU dedicated âˆ’56 MB. Restore relaunched it with its original `--minimized` flag, parent explorer.exe. Pass. |
 | Kill Notepad (aggressive) | Killed, then relaunched by restore from its WindowsApps path (packaged app), parent explorer.exe. Pass. |
 | Journal | Written before each change, deleted after a full restore. |
 
-How it works: the journal lives at `%LOCALAPPDATA%\Kill-Optimizer\journal.txt`. `--apply` restores any previous session first. Killed apps are relaunched with explorer.exe as their parent, so they get the desktop user's token and environment, even once the tool runs elevated. Throttle uses below-normal priority, not idle, so Discord voice keeps up when a game loads the CPU. Measurement noise on "available RAM" is about ±50 MB (a throttle-only run showed +54 MB).
+How it works: the journal lives at `%LOCALAPPDATA%\Kill-Optimizer\journal.txt`. `--apply` restores any previous session first. Killed apps are relaunched with explorer.exe as their parent, so they get the desktop user's token and environment, even once the tool runs elevated. Throttle uses below-normal priority, not idle, so Discord voice keeps up when a game loads the CPU. Measurement noise on "available RAM" is about Â±50 MB (a throttle-only run showed +54 MB).
 
 **Not tested yet:** stopping services (needs admin, so it waits for the install step) and real modes with the full `config.txt`. Both only with your OK, never while you play.
 
@@ -126,10 +126,10 @@ Asked for: "turning the optimizer on moves most background tasks, browser includ
 ### What moves an app (measured)
 | App kind | How | Result |
 |---|---|---|
-| Chromium/Electron/CEF (Discord, CurseForge, Hydra) | The Windows preference (real registry) works. On restart the tool also adds Chromium's `--use-adapter-luid=<high>,<low>` right after the exe; it is forwarded to the GPU process and doesn't depend on the registry. The LUID changes every boot and is read through DXGI `EnumAdapterByGpuPreference(MINIMUM_POWER)`. | Discord: 197 → 27 MB on the 5080, 6 → 129 MB on the iGPU. CurseForge: 67 → 18 MB on the 5080. |
-| Firefox/Zen | The Windows preference, plain restart. The tool closes its single window cleanly (WM_CLOSE): `browser.startup.page = 3` reopens the session and no crash is counted. | 772 → 27 MB on the 5080, 0 → 740 MB on the iGPU. **The whole 5080 fell 550 MB** (adapter total 25 s later). |
-| Qt WebEngine (Radeon Software, SignalRGB) | The switch through `QTWEBENGINE_CHROMIUM_FLAGS` in the relaunched app's environment. | Radeon: 61 → 13 MB on the 5080, 38 MB on the iGPU. SignalRGB: unchanged (19 MB); its Qt Quick view picks its adapter itself. Removed from `[igpu]` so it isn't restarted every session. Next: try `QT_D3D_ADAPTER_INDEX`. |
-| Wallpaper Engine | The Windows preference. Its CEF part takes Chromium flags through `cefcommandline` in its config.json. That worked (CEF GPU 139 → 73 MB on the 5080) but was **reverted**: the LUID dies at reboot, and a dead LUID may drop it to software rendering. | Now 115 MB on the 5080, 225 MB on the iGPU (it was 540 MB on the 5080). Open issue: started by Explorer or WMI right after several forced kills, it hung at startup (17 MB, no CPU). From a shell it started fine. Re-check after a reboot. |
+| Chromium/Electron/CEF (Discord, CurseForge, Hydra) | The Windows preference (real registry) works. On restart the tool also adds Chromium's `--use-adapter-luid=<high>,<low>` right after the exe; it is forwarded to the GPU process and doesn't depend on the registry. The LUID changes every boot and is read through DXGI `EnumAdapterByGpuPreference(MINIMUM_POWER)`. | Discord: 197 â†’ 27 MB on the 5080, 6 â†’ 129 MB on the iGPU. CurseForge: 67 â†’ 18 MB on the 5080. |
+| Firefox/Zen | The Windows preference, plain restart. The tool closes its single window cleanly (WM_CLOSE): `browser.startup.page = 3` reopens the session and no crash is counted. | 772 â†’ 27 MB on the 5080, 0 â†’ 740 MB on the iGPU. **The whole 5080 fell 550 MB** (adapter total 25 s later). |
+| Qt WebEngine (Radeon Software, SignalRGB) | The switch through `QTWEBENGINE_CHROMIUM_FLAGS` in the relaunched app's environment. | Radeon: 61 â†’ 13 MB on the 5080, 38 MB on the iGPU. SignalRGB: unchanged (19 MB); its Qt Quick view picks its adapter itself. Removed from `[igpu]` so it isn't restarted every session. Next: try `QT_D3D_ADAPTER_INDEX`. |
+| Wallpaper Engine | The Windows preference. Its CEF part takes Chromium flags through `cefcommandline` in its config.json. That worked (CEF GPU 139 â†’ 73 MB on the 5080) but was **reverted**: the LUID dies at reboot, and a dead LUID may drop it to software rendering. | Now 115 MB on the 5080, 225 MB on the iGPU (it was 540 MB on the 5080). Open issue: started by Explorer or WMI right after several forced kills, it hung at startup (17 MB, no CPU). From a shell it started fine. Re-check after a reboot. |
 | Steam UI | The Windows preference (steam.exe and steamwebhelper). Steam passes no custom switches. Tested CPU rendering: `-cef-disable-gpu` freed ~82 MB at 2.15x idle CPU, `-cef-disable-gpu-compositing` ~82 MB at 1.38x, `-cef-use-vulkan` made it worse. Not applied. | 13 MB on the 5080, 50 MB on the iGPU after a Steam restart. |
 
 A moved app keeps about 20-30 MB of presentation surfaces on the GPU that drives the monitor (more while its window is visible). So an app counts as moved when it holds more on the iGPU than on the 5080, and a session never restarts it twice.
@@ -192,9 +192,9 @@ A moved app keeps about 20-30 MB of presentation surfaces on the GPU that drives
 - **LM Studio voice auto-load off.**
   - What changed: `voice.autoLoadModel = false` in `~\.lmstudio\apps\bionic\.internal\settings.json`. The backup is in `%LOCALAPPDATA%\Kill-Optimizer\backups\`.
   - Takes effect at LM Studio's next start: the 5.8 GB Voxtral model no longer loads with the app.
-  - Its log shows Voxtral also has an idle TTL, but the app reloaded it 5 s after each TTL unload (14:20:07 → 14:20:12), so the switch is what matters.
+  - Its log shows Voxtral also has an idle TTL, but the app reloaded it 5 s after each TTL unload (14:20:07 â†’ 14:20:12), so the switch is what matters.
 - **Bloat cut (passive mode, applied):**
-  - Copilot, Widgets, Start feed and Phone Link resume were killed: 13 processes, −64 MB on the 5080, −701 MB committed RAM (measured).
+  - Copilot, Widgets, Start feed and Phone Link resume were killed: 13 processes, âˆ’64 MB on the 5080, âˆ’701 MB committed RAM (measured).
   - The Intel telemetry and driver-assistant services need admin (the one-time install).
 - **SignalRGB: stays.** Neither Qt's `QT_D3D_ADAPTER_INDEX=1` nor the Chromium flag moved its 19.7 MB. It talks to NVIDIA's driver to control the card's RGB, so that context likely has to live on the 5080.
 - **Windows Search WebView2: stays.** After a restart it came back at 46 MB on the 5080. Windows' own shell apps follow the display GPU.
@@ -202,8 +202,8 @@ A moved app keeps about 20-30 MB of presentation surfaces on the GPU that drives
   - LM Studio starts llama-server with `--fit on --fit-ctx 32000`, so llama.cpp sizes the GPU placement to the VRAM that is free at load time.
   - At 17:28 Voxtral and the background apps were still on the 5080, hence the 2.76 GB spill.
   - **Measured at 18:3x, no reload needed:** Windows moved the spilled part back into VRAM as the background apps left.
-    - llama-server in VRAM: 11,624 → **14,050 MB**.
-    - Spilled to system RAM: 2,756 → **326 MB**.
+    - llama-server in VRAM: 11,624 â†’ **14,050 MB**.
+    - Spilled to system RAM: 2,756 â†’ **326 MB**.
     - 5080 total: 15.45 GB, the card is effectively full.
     - A reload would be worse: llama.cpp `--fit` keeps a safety margin at load time.
     - Tokens/s were not measured: the model was busy serving requests and the "before" state was gone.
@@ -282,7 +282,7 @@ Asked for: an executable that starts at sign-in. First thing, it forces everythi
 - **512 MB works (you confirmed it):**
   - The model has 14,554 MB in VRAM (+444 MB over default), now at 64k context.
   - The 5080 is at 15,729 / 16,303 MB (96.5%).
-  - tok/s not benchmarked at 512.
+  - Benchmarked at 512 (same test, 64k context): 66.9 / 62.6 / 63.4 tok/s, mean 64.3, against 65.3 at the default margin with 32k context. Same speed within noise. The extra VRAM bought double the context, not speed: this MoE touches ~3B parameters per token, and the extra 444 MB is ~1.5% of its weights.
 - **Loading:** start LM Studio normally, not as admin (as admin, `lms` and PDH queries can't reach it). After a restart the first load reads the model from disk (~2.5 min instead of 25 s); turning off "Try mmap()" avoids slow lazy page-ins on the first prompt.
 
 ## Next steps
