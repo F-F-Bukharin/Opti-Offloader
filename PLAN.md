@@ -188,6 +188,27 @@ A moved app keeps about 20-30 MB of presentation surfaces on the GPU that drives
   None of these costs has been measured by an independent reviewer.
 - Possibly worth it on days with only LLM work. A/B test it with PresentMon before deciding.
 
+### Done later the same evening (you asked me to do everything I could)
+- **LM Studio voice auto-load off.**
+  - What changed: `voice.autoLoadModel = false` in `~\.lmstudio\apps\bionic\.internal\settings.json`. The backup is in `%LOCALAPPDATA%\Kill-Optimizer\backups\`.
+  - Takes effect at LM Studio's next start: the 5.8 GB Voxtral model no longer loads with the app.
+  - Its log shows Voxtral also has an idle TTL, but the app reloaded it 5 s after each TTL unload (14:20:07 → 14:20:12), so the switch is what matters.
+- **Bloat cut (passive mode, applied):**
+  - Copilot, Widgets, Start feed and Phone Link resume were killed: 13 processes, −64 MB on the 5080, −701 MB committed RAM (measured).
+  - The Intel telemetry and driver-assistant services need admin (the one-time install).
+- **SignalRGB: stays.** Neither Qt's `QT_D3D_ADAPTER_INDEX=1` nor the Chromium flag moved its 19.7 MB. It talks to NVIDIA's driver to control the card's RGB, so that context likely has to live on the 5080.
+- **Windows Search WebView2: stays.** After a restart it came back at 46 MB on the 5080. Windows' own shell apps follow the display GPU.
+- **Model server and VRAM:**
+  - LM Studio starts llama-server with `--fit on --fit-ctx 32000`, so llama.cpp sizes the GPU placement to the VRAM that is free at load time.
+  - At 17:28 Voxtral and the background apps were still on the 5080, hence the 2.76 GB spill.
+  - **Measured at 18:3x, no reload needed:** Windows moved the spilled part back into VRAM as the background apps left.
+    - llama-server in VRAM: 11,624 → **14,050 MB**.
+    - Spilled to system RAM: 2,756 → **326 MB**.
+    - 5080 total: 15.45 GB, the card is effectively full.
+    - A reload would be worse: llama.cpp `--fit` keeps a safety margin at load time.
+    - Tokens/s were not measured: the model was busy serving requests and the "before" state was gone.
+  - What's left for the model: Voxtral's ~0.93 GB still resident. LM Studio's next start without it, plus `--fit` at load, should give the model that space too.
+
 ### Open items
 - **Elevation:** relaunching with Explorer as parent gives apps the desktop user's token. A future elevated install still needs the real registry, which a normal-terminal or Task Scheduler run provides.
 - SignalRGB's Qt Quick adapter (`QT_D3D_ADAPTER_INDEX`).
