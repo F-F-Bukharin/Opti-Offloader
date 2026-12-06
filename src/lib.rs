@@ -5,10 +5,15 @@
 
 pub mod act;
 pub mod agent;
+pub mod aimode;
 pub mod gpu;
+pub mod json;
+pub mod mcp;
 pub mod offload;
+pub mod prefs;
 pub mod rules;
 pub mod sys;
+pub mod ui;
 
 use rules::{Config, Session};
 use sys::{Snapshot, image_path};

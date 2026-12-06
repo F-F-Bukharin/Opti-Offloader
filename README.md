@@ -27,8 +27,27 @@ A windowless background program that runs at every sign-in.
 - **On sign-out, `--stop` or a crash:** everything is put back (from `%LOCALAPPDATA%\Kill-Optimizer\agent-journal.txt`).
 - **Log:** `%LOCALAPPDATA%\Kill-Optimizer\agent.log`.
 
+**Tray icon and flyout.** Click the ✻ in the tray for a small flyout: Windows' shape, Claude's warm colors.
+- **Off · Efficient · AI Mode**
+  - *Off* runs everything at full power.
+  - *Efficient* is the behavior above.
+  - *AI Mode* closes every app except Windows, the AI apps (LM Studio / Bionic and everything they started) and the apps you mark "Never close". Apps with a window get a normal close first; one that asks to save is left open and listed.
+- **Relaunch apps** brings back what AI Mode closed and you want back (Discord, Claude, Zen…). Bloat like CurseForge stays closed.
+- **Apps** sets, per app, what AI Mode does with it: Auto (relaunch if it had a window), Relaunch, Stay closed, or Never close.
+- **Review with Claude** (on the Apps page) has Claude Opus sort the apps nobody has decided yet: fan, pump and input software to Never close, apps you use to Relaunch, updaters and bloat to Stay closed.
+  - Needs an internet connection and [Claude Code](https://claude.com/claude-code) signed in. Both are checked first; without them the button says why.
+  - It runs `claude -p --model opus` headless with no built-in tools, none of your settings, plugins or hooks, and one MCP server: this exe (`opti-offloader --mcp`) with two tools, `list_apps` and `set_app_choices`.
+  - It never changes an app you set yourself or one listed in `config.txt`. Paths are sent with your user folder replaced by `%USERPROFILE%`.
+  - Measured: 3 turns, about 20 s, $0.09 at API prices (on a subscription it counts toward your plan's usage).
+- **Settings:** start at sign-in, iGPU move, efficiency mode, whether AI Mode also closes games, and hotkeys (Ctrl+Alt+F9 cycles the mode, Ctrl+Alt+F12 relaunches).
+
+Your choices live in `%LOCALAPPDATA%\Kill-Optimizer\settings.txt`, so updates never overwrite them.
+
 ```powershell
 opti-offloader --install     # copy to %LOCALAPPDATA%\Programs\Opti-Offloader, start at sign-in, start now
+opti-offloader --open        # open the flyout of the running agent
+opti-offloader --ai-dry-run  # list what AI Mode would close (ai-dry-run.txt), closing nothing
+opti-offloader --review-dry-run  # Claude's app review without applying it (review-dry-run.txt)
 opti-offloader --stop        # stop it (everything released)
 opti-offloader --uninstall   # stop it and remove it from sign-in
 ```

@@ -285,6 +285,53 @@ Asked for: an executable that starts at sign-in. First thing, it forces everythi
   - Benchmarked at 512 (same test, 64k context): 66.9 / 62.6 / 63.4 tok/s, mean 64.3, against 65.3 at the default margin with 32k context. Same speed within noise. The extra VRAM bought double the context, not speed: this MoE touches ~3B parameters per token, and the extra 444 MB is ~1.5% of its weights.
 - **Loading:** start LM Studio normally, not as admin (as admin, `lms` and PDH queries can't reach it). After a restart the first load reads the model from disk (~2.5 min instead of 25 s); turning off "Try mmap()" avoids slow lazy page-ins on the first prompt.
 
+## Tray UI, AI Mode, Relaunch, Apps and Settings (2026-12-06 night, built while you gamed)
+
+Asked for: settings, per-app customization, a SUPER aggressive "AI Mode" that closes everything except the system and Bionic, and a "Relaunch apps" button that brings back apps like Discord, Claude and Zen but not bloat like CurseForge.
+
+- **`src/ui.rs`: the tray icon and flyout,** native Win32 per `.impeccable/surfaces/src-ui-rs.md`.
+  - **Tray icon:** a ✻ generated at runtime: clay in Efficient, a clay disc in AI Mode, grey when Off. Tooltip "Opti-Offloader · mode · N apps slowed". Right-click opens a menu.
+  - **Flyout (360x460):**
+    - header and session caption;
+    - an Off / Efficient / AI Mode segmented control with the clay pill;
+    - the serif result sentence with the ✻ (it pulses while AI Mode closes apps and fades in when the result changes, unless Windows animations are off);
+    - a 32 px list (Closed in red, Left open, Slowed, with MB);
+    - footer with the hotkey caption and the clay "Relaunch apps (N)" button;
+    - the Apps and Settings pages.
+  - **Implementation:** owner-drawn real buttons (Tab, Enter/Space, Esc close, Fluent dual focus ring). Theme follows Windows, High Contrast uses system colors, DPI per monitor, DWM rounded corners, closes on focus loss.
+- **`src/aimode.rs`: AI Mode.**
+  - **Never closes:**
+    - Windows itself (images under %SystemRoot%);
+    - processes started by a service or by Windows other than Explorer;
+    - `[protect]` (anti-cheat, audio, input hooks, capture);
+    - the AI apps and their trees;
+    - `[essential]` and your "Never close" apps;
+    - this tool.
+  - **How it closes:** Restart Manager asks the apps to shut down the way Windows Update does. One still showing a window is left open and listed (probably asking to save); the rest are terminated, deepest first. It runs on a worker thread, and the result comes back with freed RAM and VRAM measured.
+- **"Relaunch apps":** relaunches closed apps with Explorer as parent, dropping one-shot arguments.
+  - **Relaunched:** apps you set to Relaunch, `[relaunch]` (Discord, Claude, Zen, VS Code, Spotify, Steam, OneDrive) and any app that had a window.
+  - **Never relaunched:** `[no-relaunch]` (CurseForge, Hydra, launchers' background parts, Copilot, Edge background).
+- **`src/prefs.rs`:** mode, settings and your per-app choices in `%LOCALAPPDATA%\Kill-Optimizer\settings.txt`. The mode is remembered, but AI Mode never re-runs at sign-in.
+- **Dry run while you played:**
+  - AI Mode would close 26 apps: Steam (and the game under it, since "AI Mode also closes games" is on by default), Wallpaper Engine, SignalRGB, Discord, Zen, Radeon Software, ASUS DriverHub, Intel telemetry and others.
+  - It would not close anything of Windows, LM Studio and its model server, NVIDIA Broadcast, NZXT CAM, G HUB or Explorer.
+  - The first dry run caught Windows helpers outside the Windows folder (Defender's session helper, Search's WebView2, AMD service helpers) and the agent itself. All fixed before anything ever ran for real.
+- **Not yet tested live** (it waits for you to stop gaming): the flyout on screen, the tray icon, a real AI Mode run, Relaunch.
+
+### Claude Opus reviews the apps (MCP)
+
+Asked for: "Opus review of apps if there's a connection to the internet and a valid MCP to Claude Code".
+
+- **`src/mcp.rs`:** `opti-offloader --mcp` is a stdio MCP server (initialize, tools/list, tools/call, ping) with two tools:
+  - `list_apps`: the Apps page's list with path (user folder hidden), running, window, MB, choice and who set it (you, config, claude, default);
+  - `set_app_choices`: every decision in one call. The first version took one call per app, and each tool call is a full model turn.
+- **"Review with Claude"** (Apps page) checks for Claude Code (PATH, then `~\.local\bin`) and a TCP connection to api.anthropic.com. It then runs `claude -p --model opus --effort medium --tools "" --restricted --strict-mcp-config` with only this server, on a worker thread, with a 5-minute limit.
+- **Claude only fills gaps.** Your choices and anything in `config.txt` ([essential], [relaunch], [no-relaunch], norestart rules) are left alone, enforced both in the server and when the agent applies the result. The Apps page marks Claude's choices, and changing one makes it yours.
+- **Measured** (real runs, `--review-dry-run`, outside Claude's package):
+  - Protocol test: replies for every id, a bad path and a bad choice skipped with reasons, unknown method -32601, no username in the output.
+  - First real run: 31 s, 43 decisions. It set CurseForge, Hydra, Epic and Riot to Relaunch, overriding `[no-relaunch]`. That led to the config protection.
+  - After the fix: 3 turns, 19 s, $0.09 at API prices, 18 decisions. Fan and pump software stays Never close (from config), Claude's MCP helpers and telemetry Stay closed, SignalRGB and Deadlock Mod Manager Relaunch.
+
 ## Next steps
 
 1. **Watcher cost:** at 5-6 ms per snapshot, polling every 4 s costs ~0.15% of one core, over the < 0.1% budget. Drive it by events instead: `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` for games (zero cost while idle), plus a slow 15-30 s poll for LM Studio's model server. Measure before and after.

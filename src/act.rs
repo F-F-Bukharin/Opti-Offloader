@@ -164,7 +164,7 @@ const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023_u32 as i32;
 const MB: i64 = 1 << 20;
 
 /// Owned process or token handle.
-struct H(Handle);
+pub(crate) struct H(pub(crate) Handle);
 impl Drop for H {
     fn drop(&mut self) {
         unsafe { CloseHandle(self.0) };
@@ -197,7 +197,7 @@ impl OpenErr {
 }
 
 /// Opens a process only if it is still the one the snapshot saw (pid + create time).
-fn open(pid: u32, create: i64, access: u32) -> Result<H, OpenErr> {
+pub(crate) fn open(pid: u32, create: i64, access: u32) -> Result<H, OpenErr> {
     let h = unsafe { OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if h == 0 {
         return Err(match unsafe { GetLastError() } {
@@ -215,7 +215,7 @@ fn open(pid: u32, create: i64, access: u32) -> Result<H, OpenErr> {
 }
 
 /// The process's command line (NtQueryInformationProcess, ProcessCommandLineInformation).
-fn cmdline(h: Handle) -> Option<String> {
+pub(crate) fn cmdline(h: Handle) -> Option<String> {
     let mut buf = vec![0u64; 1024];
     for _ in 0..3 {
         let mut ret = 0u32;
@@ -736,7 +736,7 @@ fn tokens(cmd: &str) -> Vec<&str> {
 /// stops reading switches at "--"), then the original arguments minus one-shot ones:
 /// everything from "--" on, URLs ("scheme://..."), Firefox's -osint and -url <link>, and any
 /// old --use-adapter-luid. So a restart never reopens the link the app was started with.
-fn restart_line(cmd: &str, exe: &str, extra: Option<&str>) -> String {
+pub(crate) fn restart_line(cmd: &str, exe: &str, extra: Option<&str>) -> String {
     let trimmed = cmd.trim_start();
     // An unquoted exe path can contain spaces, so match it by the known path first.
     let rest = if trimmed.len() >= exe.len() && trimmed[..exe.len()].eq_ignore_ascii_case(exe) {

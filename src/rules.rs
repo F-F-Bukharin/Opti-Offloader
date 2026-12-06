@@ -44,6 +44,7 @@ pub struct Session {
     pub ai: bool,
 }
 
+#[derive(Clone)]
 pub struct Rule {
     pub name: Box<str>,
     pub acts: [Act; 3],
@@ -63,7 +64,7 @@ pub enum Via {
     Plain,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Config {
     pub apps: Vec<Rule>,
     pub protect: Vec<Box<str>>,
@@ -81,6 +82,13 @@ pub struct Config {
     /// Game launchers: the agent never slows them, because a game inherits its launcher's
     /// priority when it starts.
     pub launchers: Vec<Box<str>>,
+    /// AI Mode never closes these (fan control, overlays you rely on), besides Windows,
+    /// [protect] and the AI apps.
+    pub essential: Vec<Box<str>>,
+    /// "Relaunch apps" brings these back after AI Mode closed them.
+    pub relaunch: Vec<Box<str>>,
+    /// ...and never these (bloat), even if they had a window open.
+    pub no_relaunch: Vec<Box<str>>,
 }
 
 /// Split off the first whitespace-separated token.
@@ -112,7 +120,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
         }
         if line.starts_with('[') && line.ends_with(']') {
             section = match &line[1..line.len() - 1] {
-                s @ ("apps" | "protect" | "ai" | "ai-protect" | "game-paths" | "not-games" | "services" | "offload" | "igpu" | "keep-gpu" | "launchers") => s,
+                s @ ("apps" | "protect" | "ai" | "ai-protect" | "game-paths" | "not-games" | "services" | "offload" | "igpu" | "keep-gpu" | "launchers" | "essential" | "relaunch" | "no-relaunch") => s,
                 other => return Err(format!("config line {}: unknown section [{}]", n + 1, other)),
             };
             continue;
@@ -165,6 +173,9 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "offload" => c.offload.push(lower()),
             "keep-gpu" => c.keep_gpu.push(lower()),
             "launchers" => c.launchers.push(lower()),
+            "essential" => c.essential.push(lower()),
+            "relaunch" => c.relaunch.push(lower()),
+            "no-relaunch" => c.no_relaunch.push(lower()),
             "igpu" => {
                 let (flag, rest) = token(line);
                 let (via, name) = match flag {

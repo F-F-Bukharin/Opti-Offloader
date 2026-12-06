@@ -12,9 +12,10 @@
 
 use crate::act::{self, OpenErr};
 use crate::offload::{self, Ensured};
+use crate::prefs::{self, Prefs};
 use crate::rules::{Classifier, Config, Mode, eq_name};
 use crate::sys::{self, Snapshot, dos_path, image_path, wide};
-use crate::{detect, gpu, pick_session};
+use crate::{aimode, detect, gpu, pick_session, ui};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::io::Write;
@@ -42,6 +43,11 @@ unsafe extern "system" {
     fn MessageBoxW(h: isize, text: *const u16, caption: *const u16, kind: u32) -> i32;
     fn EnumChildWindows(parent: isize, cb: unsafe extern "system" fn(isize, isize) -> i32, l: isize) -> i32;
     fn DestroyWindow(h: isize) -> i32;
+    fn RegisterHotKey(h: isize, id: i32, mods: u32, vk: u32) -> i32;
+    fn UnregisterHotKey(h: isize, id: i32) -> i32;
+    fn RegisterWindowMessageW(name: *const u16) -> u32;
+    fn SetProcessDpiAwarenessContext(ctx: isize) -> i32;
+    fn AllowSetForegroundWindow(pid: u32) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -93,6 +99,9 @@ const WM_CLOSE: u32 = 0x0010;
 const WM_QUERYENDSESSION: u32 = 0x0011;
 const WM_ENDSESSION: u32 = 0x0016;
 const WM_TIMER: u32 = 0x0113;
+const WM_HOTKEY: u32 = 0x0312;
+const HOTKEY_MODE: i32 = 1;
+const HOTKEY_RELAUNCH: i32 = 2;
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
 const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
 const ERROR_ALREADY_EXISTS: u32 = 183;
@@ -106,6 +115,9 @@ const RUN_NAME: &str = "OptiOffloader";
 const TIMER_SWEEP: usize = 1;
 const TIMER_STOP: usize = 2;
 const TIMER_FG: usize = 3;
+/// Ctrl+Alt+F9 once toggles Off/Efficient; twice within this long means AI mode.
+const TIMER_HOTKEY: usize = 4;
+const DOUBLE_PRESS_MS: u32 = 600;
 /// Foreground changes settle for this long before we act (Alt-Tab passes through the switcher).
 const FG_DEBOUNCE_MS: u32 = 75;
 const NORMAL: u32 = 0x0020;
@@ -186,6 +198,27 @@ struct Agent {
     in_call: Vec<String>,
     /// Processes we already lifted back to normal after they inherited efficiency mode.
     normalized: Vec<(u32, i64)>,
+    prefs: Prefs,
+    /// AI Mode's worker is closing apps.
+    busy: bool,
+    /// The flyout's sentence: the last result.
+    summary: String,
+    /// "AI session · LM Studio", "Game session · Deadlock" or "Desktop".
+    caption: String,
+    /// Apps AI Mode left open (probably asking to save).
+    left_open: Vec<String>,
+    /// The Apps page as last shown, so a click maps to the right app.
+    apps_shown: Vec<String>,
+    /// Claude Code's exe, if installed (checked when the Apps page opens).
+    claude_exe: Option<PathBuf>,
+    /// Claude's review is running.
+    reviewing: bool,
+    /// A first Ctrl+Alt+F9 is waiting to see if a second one follows.
+    hotkey_pending: bool,
+}
+
+thread_local! {
+    static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether `i` or one of its ancestors (up to 16 levels) is named in `list`.
@@ -208,13 +241,21 @@ thread_local! {
 }
 
 fn with_agent(f: impl FnOnce(&mut Agent)) {
-    AGENT.with(|a| {
-        if let Ok(mut g) = a.try_borrow_mut() {
-            if let Some(agent) = g.as_mut() {
+    with_agent_ok(f);
+}
+
+/// Like `with_agent`; false when the agent was busy (borrowed) and `f` didn't run.
+fn with_agent_ok(f: impl FnOnce(&mut Agent)) -> bool {
+    AGENT.with(|a| match a.try_borrow_mut() {
+        Ok(mut g) => match g.as_mut() {
+            Some(agent) => {
                 f(agent);
+                true
             }
-        }
-    });
+            None => false,
+        },
+        Err(_) => false,
+    })
 }
 
 fn now_filetime() -> i64 {
@@ -232,6 +273,11 @@ impl Agent {
         }
         let det = detect(&self.cfg, &self.snap, &mut self.path);
         self.game_running = !det.games.is_empty();
+        self.caption = match (det.games.first(), det.ais.is_empty()) {
+            (Some(&g), _) => format!("Game session \u{00B7} {}", ui::friendly(&String::from_utf16_lossy(self.snap.t.name(g)))),
+            (None, false) => "AI session \u{00B7} LM Studio".into(),
+            (None, true) => "Desktop".into(),
+        };
         self.in_call = offload::apps_in_call();
         let (s, _) = pick_session(&det, None);
         // Passive: the agent never kills, so no app is "killed by this mode" here.
@@ -288,6 +334,13 @@ impl Agent {
 
     /// Efficiency mode for every non-essential process except the foreground app.
     fn apply(&mut self) {
+        if self.prefs.mode == prefs::Mode::Off || !self.prefs.efficiency {
+            if !self.throttled.is_empty() {
+                self.release_all();
+            }
+            self.refresh_ui();
+            return;
+        }
         if !self.refresh() {
             return;
         }
@@ -411,6 +464,7 @@ impl Agent {
                 ));
             }
             self.write_journal();
+            self.refresh_ui();
         }
     }
 
@@ -511,10 +565,13 @@ impl Agent {
     fn tick(&mut self) {
         let el = self.start.elapsed().as_secs();
         let due = IGPU_PASSES.iter().filter(|&&s| el >= s).count();
+        let igpu = self.prefs.igpu && self.prefs.mode != prefs::Mode::Off;
         if due > self.passes {
             self.passes = due;
-            self.igpu_pass();
-        } else if self.last_discovery.elapsed() >= DISCOVER_EVERY {
+            if igpu {
+                self.igpu_pass();
+            }
+        } else if igpu && self.last_discovery.elapsed() >= DISCOVER_EVERY {
             if self.refresh() {
                 if let Ok(v) = gpu::read() {
                     self.discover(&v);
@@ -537,6 +594,321 @@ impl Agent {
         let tmp = self.journal.with_extension("tmp");
         if std::fs::write(&tmp, body).is_ok() {
             let _ = std::fs::rename(&tmp, &self.journal);
+        }
+    }
+
+    /// Switches mode. AI Mode closes apps on a worker thread (the flyout keeps answering and
+    /// the ✻ pulses); its result comes back as `ui::WM_AIDONE`.
+    fn set_mode(&mut self, m: prefs::Mode) {
+        // choosing AI mode while it is on must not close the apps you reopened since
+        if self.busy || (m == prefs::Mode::Ai && self.prefs.mode == prefs::Mode::Ai) {
+            return;
+        }
+        match m {
+            prefs::Mode::Off => {
+                self.prefs.mode = m;
+                self.release_all();
+                self.summary = "Everything runs at full power.".into();
+            }
+            prefs::Mode::Efficient => {
+                self.prefs.mode = m;
+                self.summary.clear();
+                self.apply();
+            }
+            prefs::Mode::Ai => {
+                self.prefs.mode = m;
+                self.busy = true;
+                self.summary = "Closing every app except Windows and your AI\u{2026}".into();
+                self.log.line("AI Mode: closing every app except Windows, the AI apps and your essentials");
+                let (cfg, prefs, me, hwnd) = (self.cfg.clone(), self.prefs.clone(), self.me, self.hwnd);
+                std::thread::spawn(move || {
+                    let r = aimode::close_all(&cfg, &prefs, me, false, None);
+                    let b = Box::into_raw(Box::new(r));
+                    if unsafe { PostMessageW(hwnd, ui::WM_AIDONE, 0, b as isize) } == 0 {
+                        // SAFETY: the message was not posted, so we still own the box.
+                        drop(unsafe { Box::from_raw(b) });
+                    }
+                });
+            }
+        }
+        let _ = self.prefs.save();
+        self.refresh_ui();
+    }
+
+    fn finish_ai(&mut self, r: Result<aimode::Outcome, String>) {
+        self.busy = false;
+        match r {
+            Ok(o) => {
+                let sep = ui::decimal_sep();
+                let gb = |b: i64| format!("{:.1}", b.max(0) as f64 / (1u64 << 30) as f64).replace('.', &sep.to_string());
+                self.summary = format!("Freed {} GB of memory and {} GB of video memory.", gb(o.freed_ram), gb(o.freed_vram));
+                let names: Vec<String> = o.closed.iter().map(|c| c.name.clone()).collect();
+                self.log.line(&format!("AI Mode closed {} apps: {}", names.len(), names.join(", ")));
+                if !o.left_open.is_empty() {
+                    self.log.line(&format!("AI Mode left open (asked to save?): {}", o.left_open.join(", ")));
+                }
+                if !o.failed.is_empty() {
+                    self.log.line(&format!("AI Mode could not close: {}", o.failed.join(", ")));
+                }
+                self.left_open = o.left_open;
+            }
+            Err(e) => {
+                self.summary = format!("AI Mode stopped: {e}");
+                self.log.line(&self.summary.clone());
+            }
+        }
+        self.apply();
+        self.refresh_ui();
+    }
+
+    fn relaunch(&mut self) {
+        if self.busy {
+            return; // AI mode is still closing: what starts now would survive it
+        }
+        let (started, stayed, failed) = aimode::relaunch(&self.cfg, &self.prefs);
+        let names: Vec<String> = started.iter().map(|n| ui::friendly(n)).collect();
+        self.summary = match names.len() {
+            0 if failed.is_empty() => "Nothing to relaunch.".into(),
+            0 => String::new(),
+            1 => format!("Relaunched {}.", names[0]),
+            n => format!("Relaunched {} and {}.", names[..n - 1].join(", "), names[n - 1]),
+        };
+        if !failed.is_empty() {
+            self.summary.push_str(&format!(" {} didn't start; see the log.", failed.len()));
+            for f in &failed {
+                self.log.line(&format!("relaunch failed: {f}"));
+            }
+        }
+        self.log.line(&format!("relaunched: {}; stayed closed: {}", started.join(", "), stayed.join(", ")));
+        self.left_open.clear();
+        self.apply();
+        self.refresh_ui();
+    }
+
+    fn register_hotkeys(&self, on: bool) {
+        unsafe {
+            UnregisterHotKey(self.hwnd, HOTKEY_MODE);
+            UnregisterHotKey(self.hwnd, HOTKEY_RELAUNCH);
+        }
+        // Ctrl+Alt (+ no auto-repeat): F9 switches the mode, F12 relaunches
+        if on && unsafe { RegisterHotKey(self.hwnd, HOTKEY_MODE, 0x4003, 0x78) == 0 || RegisterHotKey(self.hwnd, HOTKEY_RELAUNCH, 0x4003, 0x7B) == 0 } {
+            // another program owns the combination; the flyout still works
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(data_dir().join("agent.log"))
+                .and_then(|mut f| writeln!(f, "hotkeys: Ctrl+Alt+F9/F12 already taken by another program"));
+        }
+    }
+
+    fn toggle_setting(&mut self, k: usize) {
+        match k {
+            0 => {
+                self.prefs.signin = !self.prefs.signin;
+                let cmd = if self.prefs.signin {
+                    std::env::current_exe().map(|p| format!("\"{}\"", p.display())).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                if let Err(e) = offload::run_at_signin(RUN_NAME, &cmd) {
+                    self.log.line(&format!("start at sign-in: {e}"));
+                }
+            }
+            1 => self.prefs.igpu = !self.prefs.igpu,
+            2 => self.prefs.efficiency = !self.prefs.efficiency,
+            3 => self.prefs.ai_closes_games = !self.prefs.ai_closes_games,
+            4 => {
+                self.prefs.hotkeys = !self.prefs.hotkeys;
+                self.register_hotkeys(self.prefs.hotkeys);
+            }
+            _ => return,
+        }
+        let _ = self.prefs.save();
+        self.apply(); // efficiency off releases everything
+        self.refresh_ui();
+    }
+
+    fn cycle_app(&mut self, idx: usize) {
+        let Some(name) = self.apps_shown.get(idx).cloned() else { return };
+        let next = self.prefs.choice(&self.cfg, &name).next();
+        self.prefs.set_by_user(&name, next);
+        let _ = self.prefs.save();
+        self.refresh_ui();
+    }
+
+    /// Claude Opus reviews the apps through our MCP server, on a worker thread; the result
+    /// comes back as `ui::WM_REVIEWDONE`.
+    fn start_review(&mut self) {
+        if self.reviewing {
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else { return };
+        self.reviewing = true;
+        self.summary = "Claude is reviewing your apps\u{2026}".into();
+        self.log.line("Claude review: started (Claude Code, Opus, via the opti MCP server)");
+        let hwnd = self.hwnd;
+        std::thread::spawn(move || {
+            let r = crate::mcp::review(&exe);
+            let b = Box::into_raw(Box::new(r));
+            if unsafe { PostMessageW(hwnd, ui::WM_REVIEWDONE, 0, b as isize) } == 0 {
+                // SAFETY: not posted, so the box is still ours.
+                drop(unsafe { Box::from_raw(b) });
+            }
+        });
+        self.refresh_ui();
+    }
+
+    fn finish_review(&mut self, r: Result<(String, Vec<crate::mcp::Decision>), String>) {
+        self.reviewing = false;
+        match r {
+            Ok((said, decisions)) => {
+                let changed = self.prefs.apply_review(&self.cfg, &decisions);
+                let _ = self.prefs.save();
+                for (exe, c, why) in &decisions {
+                    self.log.line(&format!("Claude: {exe} -> {} ({why})", c.label()));
+                }
+                self.log.line(&format!("Claude review: {} decisions, {changed} changed. Claude: {said}", decisions.len()));
+                self.summary = match changed {
+                    0 => "Claude reviewed your apps; nothing needed changing.".into(),
+                    1 => "Claude reviewed your apps and changed 1.".into(),
+                    n => format!("Claude reviewed your apps and changed {n}."),
+                };
+            }
+            Err(e) => {
+                self.log.line(&format!("Claude review failed: {e}"));
+                self.summary = e;
+            }
+        }
+        self.refresh_ui();
+    }
+
+    /// Everything the flyout shows, built from current state.
+    fn view(&mut self) -> ui::View {
+        let t = &self.snap.t;
+        let closed = aimode::recall();
+        let relaunchable = closed.iter().filter(|c| aimode::relaunchable(&self.cfg, &self.prefs, t, c)).count();
+        let mut rows: Vec<ui::Row> = Vec::new();
+        for c in &closed {
+            if !aimode::running(t, &c.name, &c.exe) {
+                rows.push(ui::Row { name: ui::friendly(&c.name), state: "Closed".into(), killed: true, mb: c.mb });
+            }
+        }
+        for n in &self.left_open {
+            rows.push(ui::Row { name: ui::friendly(n), state: "Left open".into(), killed: false, mb: 0 });
+        }
+        // slowed apps, grouped by exe, biggest first
+        let mut pids: Vec<u32> = self.throttled.iter().map(|th| th.pid).collect();
+        pids.sort_unstable();
+        let mut slowed: Vec<(String, u64)> = Vec::new();
+        for i in 0..t.procs.len() {
+            if pids.binary_search(&t.procs[i].pid).is_ok() {
+                let name = String::from_utf16_lossy(t.name(i));
+                match slowed.iter_mut().find(|s| s.0.eq_ignore_ascii_case(&name)) {
+                    Some(s) => s.1 += t.procs[i].private,
+                    None => slowed.push((name, t.procs[i].private)),
+                }
+            }
+        }
+        slowed.sort_by(|a, b| b.1.cmp(&a.1));
+        let slowed_apps = slowed.len();
+        for (name, bytes) in slowed {
+            rows.push(ui::Row { name: ui::friendly(&name), state: "Slowed".into(), killed: false, mb: bytes >> 20 });
+        }
+        let more = rows.len().saturating_sub(7);
+        rows.truncate(7);
+
+        let mut apps: Vec<String> = Vec::new();
+        if ui::wants_apps() {
+            let mut add = |n: &str| {
+                let n = n.to_ascii_lowercase();
+                let w: Vec<u16> = n.encode_utf16().collect();
+                if !apps.contains(&n) && !Config::listed(&self.cfg.ai, &w) {
+                    apps.push(n);
+                }
+            };
+            for n in aimode::user_apps(&self.cfg, t, &self.c, self.session) {
+                add(&n);
+            }
+            for list in [&self.cfg.relaunch, &self.cfg.no_relaunch, &self.cfg.essential] {
+                for n in list.iter() {
+                    add(n);
+                }
+            }
+            for (n, _) in &self.prefs.apps {
+                add(n);
+            }
+            for c in &closed {
+                add(&c.name);
+            }
+            apps.sort_by_key(|n| ui::friendly(n).to_ascii_lowercase());
+            self.apps_shown = apps.clone();
+            self.claude_exe = crate::mcp::find_claude();
+        }
+        let summary = if !self.summary.is_empty() {
+            self.summary.clone()
+        } else {
+            match self.prefs.mode {
+                prefs::Mode::Off => "Everything runs at full power.".into(),
+                _ if !self.prefs.efficiency => "Efficiency mode is off; only the iGPU move runs.".into(),
+                _ => format!("{slowed_apps} background apps run in efficiency mode; the one in front runs free."),
+            }
+        };
+        ui::View {
+            mode: self.prefs.mode,
+            busy: self.busy,
+            caption: if slowed_apps > 0 { format!("{} \u{00B7} {} slowed", self.caption, slowed_apps) } else { self.caption.clone() },
+            summary,
+            rows,
+            more,
+            apps: apps.iter().map(|n| (n.clone(), self.prefs.choice(&self.cfg, n), self.prefs.by_claude(n).is_some())).collect(),
+            review: if self.reviewing {
+                2
+            } else if self.claude_exe.is_some() {
+                1
+            } else {
+                0
+            },
+            settings: [self.prefs.signin, self.prefs.igpu, self.prefs.efficiency, self.prefs.ai_closes_games, self.prefs.hotkeys],
+            relaunchable,
+        }
+    }
+
+    fn tip(&self) -> String {
+        let n = {
+            let mut names: Vec<&str> = self.throttled.iter().map(|t| t.name.as_str()).collect();
+            names.sort_unstable();
+            names.dedup();
+            names.len()
+        };
+        let busy = if self.busy { " \u{00B7} closing apps\u{2026}" } else { "" };
+        format!("Opti-Offloader \u{00B7} {} \u{00B7} {n} apps slowed{busy}", self.prefs.mode.label())
+    }
+
+    /// Tray icon and tooltip always; the flyout only while it is open.
+    fn refresh_ui(&mut self) {
+        ui::tray_set(self.hwnd, self.prefs.mode, &self.tip());
+        if ui::visible() {
+            let v = self.view();
+            ui::set_view(v);
+        }
+    }
+
+    fn on_cmd(&mut self, id: usize, arg: isize) {
+        match id {
+            ui::CMD_MODE_OFF => self.set_mode(prefs::Mode::Off),
+            ui::CMD_MODE_EFFICIENT => self.set_mode(prefs::Mode::Efficient),
+            ui::CMD_MODE_AI => self.set_mode(prefs::Mode::Ai),
+            ui::CMD_RELAUNCH => self.relaunch(),
+            ui::CMD_REVIEW => self.start_review(),
+            _ if (ui::CMD_SETTING..ui::CMD_SETTING + ui::SETTING_LABELS.len()).contains(&id) => {
+                self.toggle_setting(id - ui::CMD_SETTING)
+            }
+            _ if id >= ui::CMD_APP => self.cycle_app(arg.max(0) as usize),
+            _ => {
+                // the flyout opened or changed page: show fresh state
+                let _ = self.refresh();
+                self.refresh_ui();
+            }
         }
     }
 
@@ -619,8 +991,106 @@ unsafe extern "system" fn on_foreground(_hook: isize, _event: u32, hwnd: isize, 
     });
 }
 
+/// A command from the flyout, the tray menu or a hotkey. Menus and page switches run
+/// outside the agent's borrow (a menu pumps messages while it is open).
+fn command(h: isize, id: usize, arg: isize) {
+    match id {
+        ui::CMD_OPEN => ui::toggle(Some(1)),
+        ui::CMD_PAGE_APPS | ui::CMD_PAGE_SETTINGS => ui::toggle(Some(id)),
+        ui::CMD_EXIT => unsafe {
+            DestroyWindow(h);
+        },
+        _ => with_agent(|a| a.on_cmd(id, arg)),
+    }
+}
+
 unsafe extern "system" fn wnd_proc(h: isize, msg: u32, w: usize, l: isize) -> isize {
+    let taskbar = TASKBAR_CREATED.with(|c| c.get());
     match msg {
+        ui::WM_TRAY => {
+            match ui::tray_event(l) {
+                Some(true) => ui::toggle(None),
+                Some(false) => {
+                    let state = AGENT.with(|a| {
+                        a.try_borrow().ok().and_then(|g| {
+                            g.as_ref().map(|a| {
+                                let relaunchable =
+                                    aimode::recall().iter().filter(|c| aimode::relaunchable(&a.cfg, &a.prefs, &a.snap.t, c)).count();
+                                (a.prefs.mode, if a.busy { 0 } else { relaunchable })
+                            })
+                        })
+                    });
+                    if let Some((mode, relaunchable)) = state {
+                        let cmd = ui::tray_menu(h, mode, relaunchable);
+                        if cmd != 0 {
+                            command(h, cmd, 0);
+                        }
+                    }
+                }
+                None => {}
+            }
+            0
+        }
+        ui::WM_UICMD => {
+            command(h, w, l);
+            0
+        }
+        ui::WM_OPEN => {
+            ui::toggle(Some(1));
+            0
+        }
+        ui::WM_REVIEWDONE => {
+            // SAFETY: the review thread boxed this result and posted it to us exactly once;
+            // ownership moves into the closure only when the agent can take it.
+            let p = l as *mut Result<(String, Vec<crate::mcp::Decision>), String>;
+            if !with_agent_ok(|a| a.finish_review(*unsafe { Box::from_raw(p) })) {
+                unsafe { PostMessageW(h, msg, w, l) }; // busy right now: try again shortly
+            }
+            0
+        }
+        ui::WM_AIDONE => {
+            // SAFETY: as above, for the AI mode worker's result.
+            let p = l as *mut Result<aimode::Outcome, String>;
+            if !with_agent_ok(|a| a.finish_ai(*unsafe { Box::from_raw(p) })) {
+                unsafe { PostMessageW(h, msg, w, l) };
+            }
+            0
+        }
+        WM_HOTKEY => {
+            match w as i32 {
+                HOTKEY_MODE => with_agent(|a| {
+                    if a.hotkey_pending {
+                        // second press within the window: AI mode
+                        unsafe { KillTimer(h, TIMER_HOTKEY) };
+                        a.hotkey_pending = false;
+                        a.set_mode(prefs::Mode::Ai);
+                    } else {
+                        a.hotkey_pending = true;
+                        unsafe { SetTimer(h, TIMER_HOTKEY, DOUBLE_PRESS_MS, null()) };
+                    }
+                }),
+                HOTKEY_RELAUNCH => with_agent(Agent::relaunch),
+                _ => {}
+            }
+            0
+        }
+        WM_TIMER if w == TIMER_HOTKEY => {
+            unsafe { KillTimer(h, TIMER_HOTKEY) };
+            // a single press: Off <-> Efficient (AI mode goes back to Efficient)
+            with_agent(|a| {
+                a.hotkey_pending = false;
+                let next = if a.prefs.mode == prefs::Mode::Off { prefs::Mode::Efficient } else { prefs::Mode::Off };
+                a.set_mode(next);
+            });
+            0
+        }
+        _ if taskbar != 0 && msg == taskbar => {
+            // Explorer restarted: the tray icon is gone, add it again
+            if !with_agent_ok(|a| ui::tray_add(a.hwnd, a.prefs.mode, &a.tip())) {
+                unsafe { PostMessageW(h, msg, w, l) };
+            }
+            0
+        }
         WM_TIMER if w == TIMER_SWEEP => {
             with_agent(Agent::tick);
             0
@@ -699,9 +1169,16 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
     if mutex == 0 || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         return Ok("already running".into());
     }
+    // crisp at any DPI; per-monitor v2
+    unsafe { SetProcessDpiAwarenessContext(-4) };
     let mut log = Log::open();
     let journal = data_dir().join("agent-journal.txt");
     restore_stale(&journal, &mut log);
+    let mut prefs = Prefs::load();
+    if prefs.mode == prefs::Mode::Ai {
+        prefs.mode = prefs::Mode::Efficient; // never close everything at sign-in
+    }
+    aimode::forget_all(); // a new session: what an earlier one closed isn't "closed" now
     let mut args = Vec::new();
     let (cfg, from) = crate::load_config(&mut args)?;
     let me = unsafe { sys::GetCurrentProcessId() };
@@ -736,6 +1213,10 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
         return Err(format!("CreateWindowExW failed: {}", unsafe { GetLastError() }));
     }
 
+    ui::init(hwnd);
+    let tb = wide("TaskbarCreated");
+    TASKBAR_CREATED.with(|c| c.set(unsafe { RegisterWindowMessageW(tb.as_ptr()) }));
+    ui::tray_add(hwnd, prefs.mode, "Opti-Offloader");
     let fg = act::window_pid(unsafe { act::GetForegroundWindow() });
     AGENT.with(|a| {
         *a.borrow_mut() = Some(Agent {
@@ -759,11 +1240,23 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
             game_running: false,
             in_call: Vec::new(),
             normalized: Vec::new(),
+            prefs,
+            busy: false,
+            summary: String::new(),
+            caption: String::new(),
+            left_open: Vec::new(),
+            apps_shown: Vec::new(),
+            claude_exe: crate::mcp::find_claude(),
+            reviewing: false,
+            hotkey_pending: false,
         })
     });
     // first thing: background GPU work to the iGPU, then efficiency mode
     with_agent(|a| {
-        a.igpu_pass();
+        a.register_hotkeys(a.prefs.hotkeys);
+        if a.prefs.mode != prefs::Mode::Off && a.prefs.igpu {
+            a.igpu_pass();
+        }
         a.apply();
     });
 
@@ -774,12 +1267,17 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
     }
     let mut msg: Msg = unsafe { std::mem::zeroed() };
     while unsafe { GetMessageW(&mut msg, 0, 0, 0) } > 0 {
+        if ui::dialog_message((&mut msg as *mut Msg).cast()) {
+            continue; // Tab, Enter/Space and Esc inside the flyout
+        }
         unsafe { DispatchMessageW(&msg) };
     }
     if hook != 0 {
         unsafe { UnhookWinEvent(hook) };
     }
+    ui::tray_remove(hwnd);
     with_agent(|a| {
+        a.register_hotkeys(false);
         a.release_all();
         a.log.line("stopped");
     });
@@ -883,10 +1381,46 @@ opti-offloader --install  copy to %LOCALAPPDATA%\\Programs\\Opti-Offloader, star
 opti-offloader --uninstall  stop it and remove it from sign-in
 opti-offloader --stop     stop the running agent (releases everything)
 opti-offloader --for <s>  run for <s> seconds, then release everything and exit (testing)
+opti-offloader --open     open the running agent's flyout
+opti-offloader --ai-dry-run  list what AI Mode would close (written to ai-dry-run.txt)
+opti-offloader --ai-test <exe>  AI Mode limited to one app, e.g. notepad.exe (testing)
+opti-offloader --relaunch   relaunch what AI Mode closed
+opti-offloader --mcp        MCP server over stdio (Claude's app review uses it)
+opti-offloader --review-dry-run  run Claude's app review without applying it (review-dry-run.txt)
 add --quiet to skip the message box";
+
+/// AI Mode outside the agent, for testing: `dry` lists, `only` limits it to one app.
+fn ai_cli(dry: bool, only: Option<&str>) -> Result<String, String> {
+    let mut args = Vec::new();
+    let (cfg, _) = crate::load_config(&mut args)?;
+    let prefs = Prefs::load();
+    let me = unsafe { sys::GetCurrentProcessId() };
+    let o = aimode::close_all(&cfg, &prefs, me, dry, only)?;
+    let mut s = format!("{} {} apps\n", if dry { "AI Mode would close" } else { "AI Mode closed" }, o.closed.len());
+    for c in &o.closed {
+        let back = if prefs.relaunches(&cfg, &c.name, c.had_window) { "relaunch" } else { "stays closed" };
+        s.push_str(&format!("  {:<32} {:>6} MB  window:{}  -> {back}\n", c.name, c.mb, c.had_window as u8));
+    }
+    for n in &o.left_open {
+        s.push_str(&format!("  left open (asked to save?): {n}\n"));
+    }
+    for n in &o.failed {
+        s.push_str(&format!("  could not close: {n}\n"));
+    }
+    if !dry {
+        s.push_str(&format!("freed RAM {} MB, VRAM {} MB\n", o.freed_ram >> 20, o.freed_vram >> 20));
+    }
+    let file = data_dir().join(if dry { "ai-dry-run.txt" } else { "ai-test.txt" });
+    let _ = std::fs::create_dir_all(data_dir());
+    std::fs::write(&file, &s).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(s)
+}
 
 /// Entry point of opti-offloader.exe. Returns the process exit code.
 pub fn main(mut args: Vec<String>) -> i32 {
+    if args.first().map(String::as_str) == Some("--mcp") {
+        return crate::mcp::serve(); // Claude Code talks to us over stdin/stdout
+    }
     let quiet = match args.iter().position(|a| a == "--quiet") {
         Some(i) => {
             args.remove(i);
@@ -897,6 +1431,49 @@ pub fn main(mut args: Vec<String>) -> i32 {
     let (r, show) = match args.first().map(String::as_str) {
         None => (run_agent(None), false),
         Some("--for") => (args.get(1).and_then(|s| s.parse().ok()).map(|s| run_agent(Some(s))).unwrap_or_else(|| Err(USAGE.into())), false),
+        Some("--open") => (
+            if agent_window() != 0 {
+                // we were started by you, so we may hand the agent the right to come to front
+                unsafe {
+                    AllowSetForegroundWindow(act::window_pid(agent_window()));
+                    PostMessageW(agent_window(), ui::WM_OPEN, 0, 0);
+                }
+                Ok("opened".into())
+            } else {
+                Err("Opti-Offloader isn't running.".into())
+            },
+            false,
+        ),
+        Some("--ai-dry-run") => (ai_cli(true, None), true),
+        Some("--ai-test") => (
+            match args.get(1) {
+                Some(exe) => ai_cli(false, Some(exe.as_str())),
+                None => Err(USAGE.into()),
+            },
+            true,
+        ),
+        Some("--relaunch") => {
+            let mut a = Vec::new();
+            let r = crate::load_config(&mut a).map(|(cfg, _)| {
+                let (s, k, f) = aimode::relaunch(&cfg, &Prefs::load());
+                format!("relaunched: {}\nstayed closed: {}\nfailed: {}", s.join(", "), k.join(", "), f.join(", "))
+            });
+            (r, true)
+        }
+        Some("--review-dry-run") => {
+            // Claude's review without applying it, for testing (written to review-dry-run.txt)
+            let r = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| crate::mcp::review(&exe)).and_then(|(said, d)| {
+                let mut s = format!("Claude: {said}\n{} decisions\n", d.len());
+                for (exe, c, why) in &d {
+                    s.push_str(&format!("  {exe:<32} {:<12} {why}\n", c.label()));
+                }
+                let file = data_dir().join("review-dry-run.txt");
+                let _ = std::fs::create_dir_all(data_dir());
+                std::fs::write(&file, &s).map_err(|e| format!("{}: {e}", file.display()))?;
+                Ok(s)
+            });
+            (r, true)
+        }
         Some("--install") => (install(), true),
         Some("--uninstall") => (uninstall(), true),
         Some("--stop") => (

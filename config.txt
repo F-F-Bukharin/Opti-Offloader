@@ -75,6 +75,8 @@ TextInputHost.exe
 SecurityHealthService.exe
 MsMpEng.exe
 NisSrv.exe
+DefenderSessionHelper.exe
+GameInputRawInputProxy.exe
 audiodg.exe
 RtkAudUService64.exe
 nvcontainer.exe
@@ -216,3 +218,33 @@ GalaxyClient.exe
 Playnite.DesktopApp.exe
 heroic.exe
 XboxPcApp.exe
+
+# AI Mode (opti-offloader) closes every app except Windows, [protect], the AI apps and these.
+# Change per app in the Apps page; your choices live in %LOCALAPPDATA%\Kill-Optimizer\settings.txt.
+[essential]
+NZXT CAM.exe
+cam_helper.exe
+FanControl.exe
+MSIAfterburner.exe
+RTSS.exe
+
+# "Relaunch apps" brings these back after AI Mode, plus any app that had a window open...
+[relaunch]
+Discord.exe
+Claude.exe
+zen.exe
+Code.exe
+Spotify.exe
+steam.exe
+OneDrive.exe
+
+# ...but never these, window or not.
+[no-relaunch]
+CurseForge.exe
+Curse.Agent.Host.exe
+Hydra.exe
+BlueStacksServices.exe
+RiotClientServices.exe
+EpicGamesLauncher.exe
+copilotapp.exe
+msedge.exe
