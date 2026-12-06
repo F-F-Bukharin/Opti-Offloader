@@ -275,7 +275,15 @@ Asked for: an executable that starts at sign-in. First thing, it forces everythi
 - Loading from the LM Studio window is what applies `--fit`. A CLI load (`lms load`) instead passed a fixed `--n-gpu-layers 14` and left the model almost entirely off the GPU.
 - LM Studio's model-loading guardrail (Custom 15.5 GB) blocks this 31.8 GB model; you set it to Relaxed.
 - To undo the margin change: `reg delete HKCU\Environment /v LLAMA_ARG_FIT_TARGET /f`.
-- Baseline before the margin change: 14.1 GB of the model in VRAM, 326 MB spilled, 60.8 / 62.6 / 72.5 tok/s (200-token runs, greedy). Result: below, once loaded from the window.
+- Baseline before the margin change: 14.1 GB of the model in VRAM, 326 MB spilled, 60.8 / 62.6 / 72.5 tok/s (200-token runs, greedy).
+- **256 MB was too tight.**
+  - The card went to 16.55 GB used on 16.30 physical. Windows paged the model in and out of VRAM, the GPU sat idle, and the first prompt hung at "Processing prompt 0%" for over 5 minutes.
+  - After the LM Studio restart, the CPU half of the model was also faulted in from a cold disk cache (19k page reads/s).
+- **512 MB works (you confirmed it):**
+  - The model has 14,554 MB in VRAM (+444 MB over default), now at 64k context.
+  - The 5080 is at 15,729 / 16,303 MB (96.5%).
+  - tok/s not benchmarked at 512.
+- **Loading:** start LM Studio normally, not as admin (as admin, `lms` and PDH queries can't reach it). After a restart the first load reads the model from disk (~2.5 min instead of 25 s); turning off "Try mmap()" avoids slow lazy page-ins on the first prompt.
 
 ## Next steps
 
