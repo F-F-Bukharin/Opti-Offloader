@@ -356,6 +356,51 @@ What each mode does (each includes the one before it):
   - Sonnet built the engine (aimode.rs, act.rs, rules.rs, config.txt): a shared `plan()` and `close()`, `pause_all`, `resume_all`, `close_bloat`.
   - I wrote the agent wiring.
 
+## Pausing froze the PC; every mode now kills (Opti-Loader, 2026-12-06, 22:00)
+
+**What happened.** You turned on AI Workload during a Deadlock match. Deadlock got a close request, but its window was still up after 500 ms, so it was left running; Steam was then paused. The game hung in fullscreen with the mouse captured, and the mouse lagged badly until Resume 35 s later.
+
+**Research (3 agents).**
+- Suspending any GUI process stalls the shell and broadcast messages (Raymond Chen).
+- A suspended or starved low-level hook owner stalls every input event until its 300 ms timeout, about 10 times, then Windows silently removes the hook.
+- Restart Manager is an installer tool: one app saying no cancels the whole close.
+- Process Lasso and GameShift never suspend and never use idle priority; they use below-normal priority plus EcoQoS.
+- VRAM is freed only when a process exits.
+
+**Decided with you.** Kill, never pause, and only apps you aren't using.
+
+| Mode | Kills |
+|---|---|
+| Passive | Heaviest bloat: Stay closed apps, 150 MB+, unused 10 min. |
+| Normal | All bloat unused 2 min. Also efficiency mode for background apps. |
+| Aggressive | Also any app unused 5 min (Discord while you play); bloat after 30 s. Trims background memory. |
+| AI Workload | Everything but Windows, AI apps and Never close apps, at once. Afterwards, anything that starts by itself; apps you open by hand stay. |
+
+- **Never killed by sweeps:**
+  - the app in front;
+  - games, and their launchers and helpers while they run;
+  - apps in a call;
+  - apps playing sound (WASAPI);
+  - apps over 5% of a core;
+  - apps something keeps restarting (3 kills in 10 min).
+- **Never close by default:** Zen and Claude.
+- **How it kills:**
+  1. WM_CLOSE to the app's windows.
+  2. Wait 3 s (5 s for games, which go before their launchers).
+  3. Terminate the top process, then its helpers.
+  4. Sweep for children started meanwhile.
+  - A modal "Save changes?" keeps the app alive.
+- **Renamed to Opti-Loader.** The installer stops the old agent and removes its folder and its sign-in entry.
+- **Reviews.** An Opus review of the ladder found 2 high and 5 medium issues, all fixed:
+  - a respawn sweep that could kill kept children;
+  - a rounding bug that made hand-opened apps look like strays;
+  - kills right after an install;
+  - killed save prompts;
+  - an old agent that might not have exited.
+
+  A pre-existing bug was fixed too: whole exes were read on the UI thread.
+- **Not yet measured:** RAM and VRAM before/after in Aggressive and in AI Workload (you're capturing them). Live kill tests wait until you say you're free.
+
 ## Next steps
 
 1. **Watcher cost:** at 5-6 ms per snapshot, polling every 4 s costs ~0.15% of one core, over the < 0.1% budget. Drive it by events instead: `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` for games (zero cost while idle), plus a slow 15-30 s poll for LM Studio's model server. Measure before and after.
