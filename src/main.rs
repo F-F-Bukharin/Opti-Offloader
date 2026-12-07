@@ -17,6 +17,12 @@ kill-optimizer top [ram|vram]
     RAM and dedicated VRAM per app, biggest first.
 kill-optimizer offload [--undo]
     Move the [offload] apps to the iGPU (Windows graphics preference; applies at their next launch).
+kill-optimizer ai-services install | uninstall | sync | stop | start
+    install    register the elevated task that stops/starts the [ai-services] (admin; run again after editing config.txt)
+    uninstall  remove that task and its Program Files copy (admin)
+    sync       stop or start the [ai-services] to match the current mode, as the task does
+    stop       stop every [ai-services] service now and record them (admin)
+    start      start again the services that stop or sync recorded (admin)
 Options: --config <file>   (default: config.txt beside the exe, then in the current folder)";
 
 fn main() {
@@ -25,6 +31,7 @@ fn main() {
         Some("plan") => plan(&cfg, &from, &args[1..]),
         Some("top") => top(&args[1..]),
         Some("restore") => act::restore(),
+        Some("ai-services") => ai_services(&cfg, args.get(1).map(String::as_str)),
         Some("offload") => offload::run(&cfg, args.iter().any(|a| a == "--undo")),
         _ => {
             eprintln!("{USAGE}");
@@ -350,6 +357,24 @@ fn top(args: &[String]) -> Result<(), String> {
             v.adapter, v.adapter_used / MB
         ),
         Err(e) => println!("\nVRAM unknown: {e}"),
+    }
+    Ok(())
+}
+
+/// `ai-services install|uninstall|sync|stop|start`: the services AI Workload pauses.
+fn ai_services(cfg: &kill_optimizer::rules::Config, what: Option<&str>) -> Result<(), String> {
+    use kill_optimizer::aisvc;
+    match what {
+        Some("install") => {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let dir = exe.parent().ok_or("can't tell where kill-optimizer.exe is")?;
+            println!("{}", aisvc::install(dir)?);
+        }
+        Some("uninstall") => println!("{}", aisvc::uninstall(cfg)?),
+        Some("sync") => println!("{}", aisvc::sync(cfg)?.join("\n")),
+        Some("stop") => println!("{}", aisvc::stop(cfg, None)?.join("\n")),
+        Some("start") => println!("{}", aisvc::start(cfg, &[])?.join("\n")),
+        _ => return Err("ai-services install | uninstall | sync | stop | start".into()),
     }
     Ok(())
 }

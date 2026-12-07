@@ -92,6 +92,10 @@ pub struct Config {
     /// Audio-reactive apps (RGB, visualizer wallpapers): their audio session listens to what
     /// plays, it isn't sound of their own, so it never counts as playing sound.
     pub listens: Vec<Box<str>>,
+    /// Services AI Workload stops (and starts again after). `Name*` matches by prefix.
+    /// (service, condition). AI Workload stops them all; Aggressive stops those whose
+    /// condition doesn't hold right now (see aisvc::holds).
+    pub ai_services: Vec<(Box<str>, Option<Box<str>>)>,
 }
 
 /// Split off the first whitespace-separated token.
@@ -101,6 +105,19 @@ fn token(s: &str) -> (&str, &str) {
         Some(i) => (&s[..i], s[i..].trim_start()),
         None => (s, ""),
     }
+}
+
+/// An [ai-services] name. `Name*` matches by prefix: the `*` only at the end, after at least
+/// 3 characters, because a bare `*` (or `Ab*`) would stop most services on the PC.
+fn service_name(n: usize, name: &str) -> Result<Box<str>, String> {
+    if name.contains('*') && !name.strip_suffix('*').is_some_and(|p| !p.contains('*') && p.chars().count() >= 3) {
+        return Err(format!(
+            "config line {}: `*` goes only at the end of a service name, after at least 3 characters, got {:?}",
+            n + 1,
+            name
+        ));
+    }
+    Ok(name.into())
 }
 
 fn act(t: &str) -> Option<Act> {
@@ -123,7 +140,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
         }
         if line.starts_with('[') && line.ends_with(']') {
             section = match &line[1..line.len() - 1] {
-                s @ ("apps" | "protect" | "ai" | "ai-protect" | "game-paths" | "not-games" | "services" | "offload" | "igpu" | "keep-gpu" | "launchers" | "essential" | "relaunch" | "no-relaunch" | "listens") => s,
+                s @ ("apps" | "protect" | "ai" | "ai-protect" | "game-paths" | "not-games" | "services" | "offload" | "igpu" | "keep-gpu" | "launchers" | "essential" | "relaunch" | "no-relaunch" | "listens" | "ai-services") => s,
                 other => return Err(format!("config line {}: unknown section [{}]", n + 1, other)),
             };
             continue;
@@ -167,6 +184,28 @@ pub fn parse(text: &str) -> Result<Config, String> {
                     return Err(format!("config line {}: missing service name", n + 1));
                 }
                 c.services.push((name.into(), [stop(a)?, stop(b)?, stop(d)?]));
+            }
+            "ai-services" => {
+                let (first, rest) = token(line);
+                // `if` in any case starts a condition; a bare `if` is an error, not a service named "if"
+                if first.eq_ignore_ascii_case("if") {
+                    let (cond, name) = token(rest);
+                    let cond = cond.to_ascii_lowercase();
+                    let known = cond.split('|').all(|c| {
+                        matches!(c, "game" | "xbox" | "controller") || c.strip_prefix("running:").is_some_and(|n| !n.is_empty())
+                    });
+                    if !known || name.is_empty() {
+                        // the condition ends at the first space, so running:<exe> can't hold one
+                        return Err(format!(
+                            "config line {}: expected `if <game|xbox|controller|running:exe>[|...] <service>` (running:<exe> takes an exe name without spaces), got {:?}",
+                            n + 1,
+                            line
+                        ));
+                    }
+                    c.ai_services.push((service_name(n, name)?, Some(cond.into())));
+                } else {
+                    c.ai_services.push((service_name(n, line)?, None));
+                }
             }
             "protect" => c.protect.push(lower()),
             "ai" => c.ai.push(lower()),
@@ -362,6 +401,12 @@ mod tests {
         assert!(c.relaunch.iter().any(|x| &**x == "wallpaper64.exe"));
         assert!(c.listens.iter().any(|x| &**x == "signalrgb.exe"));
         assert!(c.no_relaunch.iter().any(|x| &**x == "deadlock-mod-manager.exe"));
+        // anti-cheat services are only ever stopped while no game runs, never bare
+        for svc in ["vgc", "EasyAntiCheat", "EasyAntiCheat_EOS", "BEService", "FACEITService"] {
+            let (_, cond) = c.ai_services.iter().find(|(n, _)| n.eq_ignore_ascii_case(svc)).expect(svc);
+            assert!(cond.as_deref().is_some_and(|k| k.split('|').any(|x| x == "game")), "{svc}");
+        }
+        assert!(!c.ai_services.iter().any(|(n, _)| n.eq_ignore_ascii_case("vgk")));
     }
 
     #[test]
@@ -369,6 +414,40 @@ mod tests {
         assert!(parse("[apps]\nK K copilot.exe").err().unwrap().contains("line 2"));
         assert!(parse("[nope]").err().unwrap().contains("unknown section"));
         assert!(parse("copilot.exe").is_err());
+    }
+
+    #[test]
+    fn ai_services_if_is_case_insensitive() {
+        let c = parse("[ai-services]\nIf Xbox GamingServices\nIF Game|Controller XboxService\nif running:wallpaper64.exe Wallpaper Engine Service\nSysMain").unwrap();
+        let s: Vec<(&str, Option<&str>)> = c.ai_services.iter().map(|(n, k)| (&**n, k.as_deref())).collect();
+        assert_eq!(
+            s,
+            [
+                ("GamingServices", Some("xbox")),
+                ("XboxService", Some("game|controller")),
+                ("Wallpaper Engine Service", Some("running:wallpaper64.exe")),
+                ("SysMain", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn ai_services_bad_conditions_name_their_line() {
+        for bad in ["if", "IF", "if xbox", "if game|", "if bogus Svc", "if running: Svc"] {
+            let e = parse(&format!("[ai-services]\nSysMain\n{bad}")).err().unwrap_or_else(|| panic!("{bad:?} parsed"));
+            assert!(e.contains("line 3"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn ai_services_star_needs_a_real_prefix() {
+        for ok in ["Killer*", "Kil*", "if xbox Kil*"] {
+            assert!(parse(&format!("[ai-services]\n{ok}")).is_ok(), "{ok:?}");
+        }
+        for bad in ["*", "**", "Ab*", "*Killer", "Kil*ler", "Killer**", "if game *", "if game Ab*"] {
+            let e = parse(&format!("[ai-services]\n{bad}")).err().unwrap_or_else(|| panic!("{bad:?} parsed"));
+            assert!(e.contains("line 2") && e.contains('*'), "{bad:?}: {e}");
+        }
     }
 
     #[test]

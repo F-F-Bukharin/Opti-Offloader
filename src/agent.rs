@@ -48,6 +48,9 @@ unsafe extern "system" {
     fn MessageBoxW(h: isize, text: *const u16, caption: *const u16, kind: u32) -> i32;
     fn EnumChildWindows(parent: isize, cb: unsafe extern "system" fn(isize, isize) -> i32, l: isize) -> i32;
     fn DestroyWindow(h: isize) -> i32;
+    fn GetClassNameW(h: isize, name: *mut u16, len: i32) -> i32;
+    fn EnumWindows(cb: unsafe extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
+    fn IsWindowVisible(hwnd: isize) -> i32;
     fn RegisterHotKey(h: isize, id: i32, mods: u32, vk: u32) -> i32;
     fn UnregisterHotKey(h: isize, id: i32) -> i32;
     fn RegisterWindowMessageW(name: *const u16) -> u32;
@@ -60,6 +63,7 @@ unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> isize;
     fn CreateMutexW(attrs: *const c_void, owner: i32, name: *const u16) -> isize;
     fn GetLastError() -> u32;
+    fn TerminateProcess(h: isize, code: u32) -> i32;
     fn GetLocalTime(t: *mut [u16; 8]);
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
     fn WaitForSingleObject(h: isize, ms: u32) -> u32;
@@ -193,6 +197,19 @@ struct Agent {
     me: u32,
     session: u32,
     throttled: Vec<Thr>,
+    /// Game and AI processes raised to High priority (EcoQoS off), with what to restore.
+    boosted: Vec<Thr>,
+    /// Game/AI processes we couldn't open (protected by anti-cheat, elevated): left alone.
+    boost_skip: Vec<(u32, i64)>,
+    /// Boosted processes whose restore failed (kept and retried every sweep): already logged.
+    boost_fail: Vec<(u32, i64)>,
+    /// Throttled processes whose release failed (kept and retried every sweep): already logged.
+    throttle_fail: Vec<(u32, i64)>,
+    /// Indices (in the current snapshot) of the running games and AI apps, from `refresh`.
+    games: Vec<usize>,
+    ais: Vec<usize>,
+    /// The anti-cheat that last kept games from being boosted (logged once per change).
+    ac_noted: String,
     /// Processes we can't open, or that set their own above-normal priority: left alone.
     skip: Vec<(u32, i64)>,
     fg: u32,
@@ -244,6 +261,28 @@ struct Agent {
     fg_seen: Vec<(String, Instant)>,
     /// The sweep's worker is closing apps.
     bloat_busy: bool,
+    /// [igpu] apps already restarted this run (lowercase exe names): never restarted again,
+    /// even if they still hold some discrete-GPU memory (Zen kept 60 MB and was restarted
+    /// at every pass).
+    igpu_tried: Vec<String>,
+    /// Lowercase exe paths whose iGPU preference couldn't be written (retried every pass,
+    /// logged once per heavy-mode entry).
+    pref_failed: Vec<String>,
+    /// Last dGPU evacuation (AI Workload / Aggressive); None = due now.
+    evac_at: Option<Instant>,
+    /// The shell was restarted onto the iGPU in this mode already.
+    shell_done: bool,
+    /// Aggressive: which [ai-services] conditions held at the last sync, and a change seen
+    /// once that waits for a second look before services are stopped.
+    svc_sig: Option<Vec<bool>>,
+    svc_pending: Option<Vec<bool>>,
+    /// The elevated task isn't registered (it didn't run): schtasks isn't called again, and
+    /// nothing is logged again, until the next mode change.
+    task_missing: bool,
+    /// The last error logged for `aisvc::context` and for the live-mode file: a failure that
+    /// repeats every sweep is logged once per distinct error.
+    ctx_err: String,
+    live_err: String,
     ticks: u32,
     /// When AI Workload finished its first pass: apps that start by themselves after it die.
     ai_started: Option<Instant>,
@@ -262,6 +301,41 @@ thread_local! {
     static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+/// The dGPU evacuation (AI Workload / Aggressive) runs at most this often.
+const EVAC_EVERY: Duration = Duration::from_secs(15);
+/// In AI Workload / Aggressive an app this young that lands on the discrete GPU is restarted
+/// onto the iGPU at once, foreground or not: the dGPU belongs to the AI or the game.
+const YOUNG_S: i64 = 90;
+
+/// The modes that clear the discrete GPU and stop the [ai-services].
+fn heavy(m: prefs::Mode) -> bool {
+    matches!(m, prefs::Mode::Ai | prefs::Mode::Aggressive)
+}
+
+/// Explorer shows a window you'd lose (a folder, a file copy, a Properties dialog):
+/// restarting it would close that.
+fn explorer_busy(pid: u32) -> bool {
+    unsafe extern "system" fn each(w: isize, l: isize) -> i32 {
+        // SAFETY: `l` is the &mut (pid, found) below, alive for the whole EnumWindows call.
+        let st = unsafe { &mut *(l as *mut (u32, bool)) };
+        if act::window_pid(w) == st.0 && unsafe { IsWindowVisible(w) } != 0 {
+            let mut buf = [0u16; 64];
+            let n = unsafe { GetClassNameW(w, buf.as_mut_ptr(), buf.len() as i32) };
+            let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+            // a folder, a file copy, a dialog (Properties, "replace or skip"); explorer also
+            // owns many invisible-in-practice helper windows, which don't count
+            if matches!(class.as_str(), "CabinetWClass" | "ExploreWClass" | "#32770" | "OperationStatusWindow") {
+                st.1 = true;
+                return 0;
+            }
+        }
+        1
+    }
+    let mut st = (pid, false);
+    unsafe { EnumWindows(each, &mut st as *mut (u32, bool) as isize) };
+    st.1
+}
+
 /// Whether `i` or one of its ancestors (up to 16 levels) is named in `list`.
 fn in_tree_of(t: &crate::sys::Table, c: &Classifier, i: usize, list: &[Box<str>]) -> bool {
     let mut k = i;
@@ -275,6 +349,32 @@ fn in_tree_of(t: &crate::sys::Table, c: &Classifier, i: usize, list: &[Box<str>]
         }
     }
     false
+}
+
+/// Whether `i` is one of the running games (`roots`, indices into `t`) or was started by one:
+/// its anti-cheat, overlay and helpers, whose exes often lie outside [game-paths].
+fn in_game_tree(t: &crate::sys::Table, c: &Classifier, i: usize, roots: &[usize]) -> bool {
+    let mut k = i;
+    for _ in 0..32 {
+        if roots.contains(&k) {
+            return true;
+        }
+        match c.parent(t, k) {
+            Some(p) => k = p,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Exe names of the processes with an audio stream open. An app can play from a same-named
+/// child (a browser's audio service), so callers match by name, not by the pid that holds it.
+fn audio_names(t: &crate::sys::Table) -> Vec<&[u16]> {
+    let pids: Vec<u32> = crate::audio::session_peaks().into_iter().map(|s| s.0).collect();
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    (0..t.procs.len()).filter(|&i| pids.contains(&t.procs[i].pid)).map(|i| t.name(i)).collect()
 }
 
 thread_local! {
@@ -323,6 +423,8 @@ impl Agent {
         }
         let det = detect(&self.cfg, &self.snap, &mut self.path);
         self.game_running = !det.games.is_empty();
+        self.games = det.games.clone();
+        self.ais = det.ais.clone();
         self.caption = match (det.games.first(), det.ais.is_empty()) {
             (Some(&g), _) => format!("Game session \u{00B7} {}", ui::friendly(&String::from_utf16_lossy(self.snap.t.name(g)))),
             (None, false) => "AI session \u{00B7} LM Studio".into(),
@@ -411,6 +513,7 @@ impl Agent {
         if !self.refresh() {
             return;
         }
+        self.boost();
         if !self.prefs.mode.slows() {
             if !self.throttled.is_empty() {
                 self.release_all();
@@ -430,6 +533,7 @@ impl Agent {
                     && !self.c.protected[i]
                     && !free[i]
                     && !Config::listed(&self.cfg.launchers, t.name(i))
+                    && !never_slowed(&self.cfg, t.name(i))
                     && !in_tree_of(t, &self.c, i, &self.cfg.keep_gpu)
                     && !self.skip.iter().any(|s| s.0 == p.pid && s.1 == p.create)
             })
@@ -442,6 +546,7 @@ impl Agent {
         let mut errors: Vec<String> = Vec::new();
 
         // give back what is now foreground or protected; forget what exited
+        let mut throttle_fail = std::mem::take(&mut self.throttle_fail);
         self.throttled.retain(|th| {
             let Some(i) = index(th.pid).filter(|&i| t.procs[i].create == th.create) else {
                 changed = true;
@@ -451,13 +556,25 @@ impl Agent {
                 return true;
             }
             changed = true;
-            freed += 1;
             match act::unthrottle_pid(th.pid, th.create, th.prio, th.memp) {
-                Ok(()) | Err(OpenErr::Gone) => {}
-                Err(e) => errors.push(format!("release {} ({}): {}", th.name, th.pid, e.text())),
+                Ok(()) => {
+                    freed += 1;
+                    false
+                }
+                Err(OpenErr::Gone) => false,
+                // still throttled: kept (and in the journal) so the next sweep retries; logged once
+                Err(e) => {
+                    if !throttle_fail.contains(&(th.pid, th.create)) {
+                        throttle_fail.push((th.pid, th.create));
+                        errors.push(format!("release {} ({}): {}", th.name, th.pid, e.text()));
+                    }
+                    true
+                }
             }
-            false
         });
+        // retried and released, or exited: no longer failing
+        throttle_fail.retain(|f| self.throttled.iter().any(|th| th.pid == f.0 && th.create == f.1));
+        self.throttle_fail = throttle_fail;
 
         let mut added = 0;
         for i in 0..n {
@@ -562,13 +679,21 @@ impl Agent {
         let mut moves = act::igpu_moves(&self.cfg, &self.snap.t, &self.c, &v, luid);
         // an app with an audio stream open waits: restarting it reopens the stream, and a
         // Bluetooth headset switches profiles (stereo / hands-free) and drops for a moment
-        let audio: Vec<u32> = crate::audio::session_peaks().into_iter().map(|s| s.0).collect();
-        if !audio.is_empty() {
+        {
             let t = &self.snap.t;
-            let names: Vec<&[u16]> = (0..t.procs.len()).filter(|&i| audio.contains(&t.procs[i].pid)).map(|i| t.name(i)).collect();
+            let names = audio_names(t);
             for m in moves.iter_mut().filter(|m| m.skip.is_none()) {
                 if names.iter().any(|n| *n == t.name(m.root)) {
                     m.skip = Some("audio stream open (a restart would drop a Bluetooth headset)");
+                }
+            }
+        }
+        {
+            let t = &self.snap.t;
+            for m in moves.iter_mut().filter(|m| m.skip.is_none()) {
+                let n = String::from_utf16_lossy(t.name(m.root)).to_ascii_lowercase();
+                if self.igpu_tried.contains(&n) {
+                    m.skip = Some("already restarted once this run");
                 }
             }
         }
@@ -577,7 +702,7 @@ impl Agent {
         } else if moves.iter().any(|m| m.skip.is_none()) {
             let mut report = Vec::new();
             match act::igpu_restart(&self.cfg, &self.snap, &self.c, &moves, luid, &mut report) {
-                Ok(_) => {}
+                Ok(done) => self.igpu_tried.extend(done.into_iter().map(|n| n.to_ascii_lowercase())),
                 Err(e) => report.push(format!("restart failed: {e}")),
             }
             for l in report {
@@ -648,6 +773,296 @@ impl Agent {
         }
     }
 
+    /// Runs the elevated task that stops or starts the [ai-services] for the mode just set.
+    fn sync_services(&mut self, was: prefs::Mode) {
+        if self.cfg.ai_services.is_empty() || (!heavy(self.prefs.mode) && !heavy(was) && !crate::aisvc::pending()) {
+            return;
+        }
+        self.svc_pending = None;
+        // None when not Aggressive, or when the context can't be read: `watch_services` then
+        // takes the baseline at its next successful look
+        self.svc_sig = if self.prefs.mode == prefs::Mode::Aggressive { self.services_signature() } else { None };
+        self.run_sync_task(self.prefs.mode);
+    }
+
+    /// Which [ai-services] conditions hold now. None when the context can't be read (logged
+    /// once per distinct error): the caller skips this look.
+    fn services_signature(&mut self) -> Option<Vec<bool>> {
+        match crate::aisvc::context(&self.cfg) {
+            Ok(c) => {
+                self.ctx_err.clear();
+                Some(crate::aisvc::signature(&self.cfg, &c))
+            }
+            Err(e) => {
+                if self.ctx_err != e {
+                    self.log.line(&format!("AI services: can't read what the game needs ({e}); not syncing"));
+                    self.ctx_err = e;
+                }
+                None
+            }
+        }
+    }
+
+    /// Writes `mode` where the elevated task reads it (settings.txt holds the mode from before
+    /// AI Workload, so the task would never see it), then runs the task. A task that isn't
+    /// registered is remembered: schtasks isn't called and nothing is logged again until the
+    /// next mode change (`set_mode`).
+    fn run_sync_task(&mut self, mode: prefs::Mode) {
+        if self.task_missing {
+            return;
+        }
+        match crate::aisvc::set_live_mode(mode) {
+            Ok(()) => self.live_err.clear(),
+            Err(e) => {
+                if self.live_err != e {
+                    self.log.line(&format!("AI services: live mode not written ({e})"));
+                    self.live_err = e;
+                }
+            }
+        }
+        if let Err(e) = crate::aisvc::run_task(crate::aisvc::TASK_SYNC) {
+            self.task_missing = true;
+            let hint = if e.contains("ai-services install") { "" } else { "; run `kill-optimizer ai-services install` as admin" };
+            self.log.line(&format!("AI services: {e}{hint}. Not tried again until the mode changes"));
+        }
+    }
+
+    /// Aggressive: a service's condition changed (a game, the Xbox launcher, a controller, an
+    /// app started or exited). Something now needed starts at once; something no longer
+    /// needed stops only if the next look agrees (a launcher handing off to its game).
+    fn watch_services(&mut self) {
+        if self.task_missing
+            || self.prefs.mode != prefs::Mode::Aggressive
+            || !self.cfg.ai_services.iter().any(|s| s.1.is_some())
+        {
+            return;
+        }
+        // can't read the context: skip this look, keep the previous signature
+        let Some(now) = self.services_signature() else { return };
+        let Some(old) = self.svc_sig.as_ref() else {
+            self.svc_sig = Some(now);
+            return;
+        };
+        if *old == now {
+            self.svc_pending = None;
+            return;
+        }
+        let gained = now.iter().zip(old).any(|(n, o)| *n && !*o);
+        if gained || self.svc_pending.as_ref() == Some(&now) {
+            self.log.line("AI services: what the game needs changed; syncing");
+            self.sync_services(self.prefs.mode);
+        } else {
+            self.svc_pending = Some(now);
+        }
+    }
+
+    /// AI Workload and Aggressive: everything that isn't AI or a game leaves the discrete GPU.
+    /// Once per mode entry: the [igpu] apps (Zen, Discord...) are restarted there and explorer
+    /// is restarted (unless it has a window open: a folder, a copy, a dialog). Every pass:
+    /// apps holding VRAM on it get the iGPU preference (recorded in agent-igpu.txt, like
+    /// discover's), and an app you opened under 90 s ago that landed there is restarted onto
+    /// the iGPU once. What stays: dwm and csrss, which live on the GPU that drives the screen.
+    fn evacuate(&mut self) {
+        self.evac_at = Some(Instant::now());
+        if !self.prefs.igpu {
+            return;
+        }
+        let first = !self.shell_done;
+        self.shell_done = true; // one try per mode entry, game or not
+        if first {
+            self.igpu_pass();
+        } else if !self.refresh() {
+            return;
+        }
+        let Ok(v) = gpu::read() else { return };
+        // a real second GPU, not the one that holds the most VRAM (igpu_pass's guard)
+        let Some(luid) = gpu::low_power_luid().filter(|&l| !gpu::pdh_name(l).eq_ignore_ascii_case(&v.adapter)) else {
+            return;
+        };
+        let wins = act::top_windows();
+        let t = &self.snap.t;
+        let n = t.procs.len();
+        let now = now_filetime();
+        let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()).to_ascii_lowercase() + "\\";
+        let mut lines = Vec::new();
+        let mut young: Vec<act::Move> = Vec::new();
+        let mut audio: Option<Vec<&[u16]>> = None;
+
+        // Just opened by you (started from explorer, with a window) and on the dGPU: restart
+        // it onto the iGPU now. VRAM counted over its own process tree.
+        for i in 0..n {
+            let p = t.procs[i];
+            let name = t.name(i);
+            if p.session != self.session
+                || p.pid == self.me
+                || now < p.create
+                || (now - p.create) / 10_000_000 >= YOUNG_S
+                || !act::has_window(&wins, p.pid)
+                || !self.c.parent(t, i).is_none_or(|pi| eq_name(t.name(pi), "explorer.exe"))
+                || self.c.protected[i]
+                || never_slowed(&self.cfg, name)
+                || Config::listed(&self.cfg.ai, name)
+                || Config::listed(&self.cfg.ai_protect, name)
+                || Config::listed(&self.cfg.keep_gpu, name)
+                || Config::listed(&self.cfg.launchers, name)
+                || Config::listed(&self.cfg.essential, name)
+            {
+                continue;
+            }
+            let lname = String::from_utf16_lossy(name).to_ascii_lowercase();
+            if self.igpu_tried.contains(&lname) {
+                continue;
+            }
+            let (mut dgpu, mut igpu) = (0u64, 0u64);
+            for j in 0..n {
+                let mut k = j;
+                let mut inside = false;
+                for _ in 0..32 {
+                    if k == i {
+                        inside = true;
+                        break;
+                    }
+                    match self.c.parent(t, k) {
+                        Some(pk) => k = pk,
+                        None => break,
+                    }
+                }
+                if inside {
+                    dgpu += v.of(t.procs[j].pid);
+                    igpu += v.off(t.procs[j].pid);
+                }
+            }
+            // over the cap it is most likely a game outside [game-paths]: never touched
+            if dgpu < act::MIN_DGPU || dgpu > DISCOVER_MAX || act::moved(dgpu, igpu) {
+                continue;
+            }
+            if image_path(p.pid, &mut self.path) && self.cfg.is_game(&self.path) {
+                continue;
+            }
+            let Some(exe) = dos_path(p.pid) else { continue };
+            let lower = exe.to_ascii_lowercase();
+            if lower.starts_with(&windir) || lower.contains(r"\windowsapps\") || offload::in_call(&exe) {
+                continue;
+            }
+            // an open audio stream: a restart would drop a Bluetooth headset for a moment.
+            // By exe name, as igpu_pass does: a browser plays from a same-named child process.
+            let sound = audio.get_or_insert_with(|| audio_names(t));
+            if sound.iter().any(|s| *s == name) {
+                continue;
+            }
+            let dir = std::path::Path::new(&exe).parent().map(|d| d.to_path_buf()).unwrap_or_default();
+            let via = if dir.join("resources.pak").exists() || dir.join("chrome_100_percent.pak").exists() {
+                crate::rules::Via::Switch
+            } else {
+                crate::rules::Via::Plain
+            };
+            young.push(act::Move { root: i, procs: 1, dgpu, igpu, via, skip: None });
+        }
+
+        // Everything else on the dGPU gets the iGPU preference, from its next start.
+        let mut explorer: Option<usize> = None;
+        for i in 0..n {
+            let p = t.procs[i];
+            let used = v.of(p.pid);
+            let name = t.name(i);
+            if used < 4 << 20
+                || used > DISCOVER_MAX
+                || now < p.create
+                || (now - p.create) / 10_000_000 < DISCOVER_MIN_AGE_S
+                || p.session != self.session
+                || p.pid == self.me
+                || eq_name(name, "dwm.exe")
+                || eq_name(name, "csrss.exe")
+                || Config::listed(&self.cfg.ai, name)
+                || Config::listed(&self.cfg.ai_protect, name)
+                || Config::listed(&self.cfg.keep_gpu, name)
+                || in_tree_of(t, &self.c, i, &self.cfg.ai)
+                || in_tree_of(t, &self.c, i, &self.cfg.keep_gpu)
+            {
+                continue;
+            }
+            if image_path(p.pid, &mut self.path) && self.cfg.is_game(&self.path) {
+                continue;
+            }
+            // a game's anti-cheat, overlay or helper, even from outside [game-paths]
+            // (not `protected`: that includes explorer, which the restart below needs)
+            if in_game_tree(t, &self.c, i, &self.games) {
+                continue;
+            }
+            // explorer comes back on the iGPU once restarted; Start, Search and the touch
+            // keyboard come back on the GPU that drives the screen, so they are left alone
+            let is_explorer = eq_name(name, "explorer.exe");
+            if used >= 8 << 20 && is_explorer {
+                explorer = Some(i);
+            }
+            let Some(exe) = dos_path(p.pid) else { continue };
+            // Windows' own apps stay (dwm and csrss were skipped above); explorer is the one
+            // exception: its preference is what makes the restart land on the iGPU
+            if !is_explorer && exe.to_ascii_lowercase().starts_with(&windir) {
+                continue;
+            }
+            if self.discovered.iter().any(|d| d.eq_ignore_ascii_case(&exe)) {
+                continue;
+            }
+            match offload::ensure(&exe) {
+                Ok(Ensured::Set) => {
+                    lines.push(format!("iGPU preference set: {exe} ({} MB on the discrete GPU)", used >> 20));
+                    let _ = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(data_dir().join("agent-igpu.txt"))
+                        .and_then(|mut f| writeln!(f, "{exe}"));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    // not marked discovered: retried at the next pass, logged once per mode entry
+                    let lower = exe.to_ascii_lowercase();
+                    if !self.pref_failed.contains(&lower) {
+                        lines.push(format!("iGPU preference for {exe}: {e}"));
+                        self.pref_failed.push(lower);
+                    }
+                    continue;
+                }
+            }
+            self.discovered.push(exe);
+        }
+
+        if !young.is_empty() {
+            let mut report = Vec::new();
+            match act::igpu_restart(&self.cfg, &self.snap, &self.c, &young, luid, &mut report) {
+                Ok(done) => self.igpu_tried.extend(done.into_iter().map(|n| n.to_ascii_lowercase())),
+                Err(e) => report.push(format!("restart failed: {e}")),
+            }
+            // tried once either way: an app that comes back on the dGPU is left alone
+            for m in &young {
+                self.igpu_tried.push(String::from_utf16_lossy(t.name(m.root)).to_ascii_lowercase());
+            }
+            lines.extend(report.into_iter().map(|l| format!("new app off the dGPU: {}", l.trim())));
+        }
+
+        if let Some(i) = explorer.filter(|_| first && !self.game_running) {
+            let p = t.procs[i];
+            if explorer_busy(p.pid) {
+                lines.push("explorer has a window open (folder, copy, dialog): not restarted".into());
+            } else if let Ok(h) = act::open(p.pid, p.create, 0x0001) {
+                if unsafe { TerminateProcess(h.0, 1) } != 0 {
+                    lines.push("explorer restarted onto the iGPU".into());
+                    // Windows normally starts the shell again by itself; if not, we do
+                    std::thread::spawn(|| {
+                        std::thread::sleep(Duration::from_secs(4));
+                        let mut s = Snapshot::new();
+                        if s.refresh().is_ok() && !(0..s.t.procs.len()).any(|i| eq_name(s.t.name(i), "explorer.exe")) {
+                            let _ = std::process::Command::new("explorer.exe").spawn();
+                        }
+                    });
+                }
+            }
+        }
+        for l in lines {
+            self.log.line(&l);
+        }
+    }
+
     fn tick(&mut self) {
         let el = self.start.elapsed().as_secs();
         let due = IGPU_PASSES.iter().filter(|&&s| el >= s).count();
@@ -663,6 +1078,12 @@ impl Agent {
                     self.discover(&v);
                 }
             }
+        }
+        if heavy(self.prefs.mode) && !self.busy && self.evac_at.is_none_or(|t| t.elapsed() >= EVAC_EVERY) {
+            self.evacuate();
+        }
+        if !self.busy {
+            self.watch_services();
         }
         self.note_sound();
         self.apply();
@@ -843,7 +1264,9 @@ impl Agent {
                 if p.session != self.session || (now - p.create) / 10_000_000 < bloat_idle as i64 || seen.contains(&name) {
                     return false;
                 }
-                if self.c.parent(t, i).is_some_and(|pi| !eq_name(t.name(pi), "explorer.exe")) {
+                // started by Explorer, by nothing, or from another session (a service, the
+                // Store's startup tasks): PredatorSense, Phone Link and DSATray start that way
+                if self.c.parent(t, i).is_some_and(|pi| t.procs[pi].session == self.session && !eq_name(t.name(pi), "explorer.exe")) {
                     return false;
                 }
                 seen.push(name);
@@ -923,15 +1346,127 @@ impl Agent {
         self.refresh_ui();
     }
 
+    /// Games and AI apps (and everything they started) run at High priority with EcoQoS off,
+    /// in every mode, while everything else gets efficiency mode (Normal and up). Games are
+    /// boosted only while no anti-cheat runs: opening a protected game's process to change it
+    /// is what anti-cheat looks for.
+    fn boost(&mut self) {
+        // lowercase: `eq_name` folds the case of the process name only
+        const ANTI_CHEAT: [&str; 8] = [
+            "vgc.exe", "easyanticheat.exe", "easyanticheat_eos.exe", "beservice.exe",
+            "beservice_x64.exe", "faceit.exe", "faceitservice.exe", "eacefsubprocess.exe",
+        ];
+        let t = &self.snap.t;
+        let n = t.procs.len();
+        let ac = (0..n).find(|&i| ANTI_CHEAT.iter().any(|a| eq_name(t.name(i), a)));
+        let ac_name = ac.map(|i| String::from_utf16_lossy(t.name(i))).unwrap_or_default();
+        if !self.games.is_empty() && ac_name != self.ac_noted {
+            if !ac_name.is_empty() {
+                self.log.line(&format!("boost: games left at their own priority while {ac_name} runs"));
+            }
+            self.ac_noted = ac_name.clone();
+        }
+        let mut roots = self.ais.clone();
+        if ac.is_none() {
+            roots.extend(&self.games);
+        }
+        let mut want = vec![false; n];
+        if !roots.is_empty() {
+            for i in 0..n {
+                let p = t.procs[i];
+                if p.pid <= 4 || p.pid == self.me || p.session != self.session {
+                    continue;
+                }
+                let mut k = i;
+                for _ in 0..32 {
+                    if roots.contains(&k) {
+                        want[i] = true;
+                        break;
+                    }
+                    match self.c.parent(t, k) {
+                        Some(pi) => k = pi,
+                        None => break,
+                    }
+                }
+            }
+        }
+        let mut by_pid: Vec<(u32, usize)> = (0..n).map(|i| (t.procs[i].pid, i)).collect();
+        by_pid.sort_unstable();
+        let index = |pid: u32| by_pid.binary_search_by_key(&pid, |e| e.0).ok().map(|k| by_pid[k].1);
+        let (mut added, mut freed) = (0usize, 0usize);
+        let mut failed: Vec<(u32, i64, String)> = Vec::new();
+        self.boosted.retain(|b| {
+            let Some(i) = index(b.pid).filter(|&i| t.procs[i].create == b.create) else { return false };
+            if want[i] {
+                return true;
+            }
+            match act::unthrottle_pid(b.pid, b.create, b.prio, b.memp) {
+                Ok(()) => {
+                    freed += 1;
+                    false
+                }
+                Err(OpenErr::Gone) => false,
+                // still at High: kept (and in the journal) so the next sweep retries
+                Err(e) => {
+                    failed.push((b.pid, b.create, format!("restore {} ({}): {}", b.name, b.pid, e.text())));
+                    true
+                }
+            }
+        });
+        for (pid, create, msg) in failed {
+            if !self.boost_fail.contains(&(pid, create)) {
+                self.boost_fail.push((pid, create));
+                self.log.line(&msg);
+            }
+        }
+        // retried and restored, or exited: no longer failing
+        self.boost_fail.retain(|f| self.boosted.iter().any(|b| b.pid == f.0 && b.create == f.1));
+        for i in 0..n {
+            let p = t.procs[i];
+            if !want[i]
+                || self.boosted.iter().any(|b| b.pid == p.pid && b.create == p.create)
+                || self.boost_skip.iter().any(|s| s.0 == p.pid && s.1 == p.create)
+            {
+                continue;
+            }
+            match act::boost_pid(p.pid, p.create) {
+                Ok(Some((prio, memp))) => {
+                    // High inherited from a boosted parent: its own state is normal
+                    let parent_boosted = self.c.parent(t, i).is_some_and(|pi| {
+                        let q = t.procs[pi];
+                        self.boosted.iter().any(|b| b.pid == q.pid && b.create == q.create)
+                    });
+                    let (prio, memp) =
+                        if prio == act::HIGH_PRIORITY_CLASS && parent_boosted { (NORMAL, 5) } else { (prio, memp) };
+                    self.boosted.push(Thr { pid: p.pid, create: p.create, prio, memp, name: String::from_utf16_lossy(t.name(i)) });
+                    added += 1;
+                }
+                Ok(None) | Err(_) => self.boost_skip.push((p.pid, p.create)),
+            }
+        }
+        let alive = |s: &(u32, i64)| index(s.0).is_some_and(|i| t.procs[i].create == s.1);
+        self.boost_skip.retain(alive);
+        if added + freed > 0 {
+            let mut names: Vec<&str> = self.boosted.iter().map(|b| b.name.as_str()).collect();
+            names.sort_unstable();
+            names.dedup();
+            self.log.line(&format!("boost: +{added} -{freed}, {} at High priority ({})", self.boosted.len(), names.join(", ")));
+            self.write_journal();
+        }
+    }
+
     /// Current efficiency set, rewritten whole (tmp + rename) so a crash leaves a usable record.
     fn write_journal(&mut self) {
-        if self.throttled.is_empty() {
+        if self.throttled.is_empty() && self.boosted.is_empty() {
             let _ = std::fs::remove_file(&self.journal);
             return;
         }
         let mut body = String::new();
         for th in &self.throttled {
             body.push_str(&format!("T\t{}\t{}\t{}\t{}\t{}\n", th.pid, th.create, th.prio, th.memp, th.name));
+        }
+        for b in &self.boosted {
+            body.push_str(&format!("B\t{}\t{}\t{}\t{}\t{}\n", b.pid, b.create, b.prio, b.memp, b.name));
         }
         let tmp = self.journal.with_extension("tmp");
         if std::fs::write(&tmp, body).is_ok() {
@@ -948,6 +1483,15 @@ impl Agent {
         }
         let was = self.prefs.mode;
         self.ai_started = None;
+        self.task_missing = false; // a mode change tries the elevated task once more
+        // entering AI Workload or Aggressive from a light mode clears the discrete GPU from
+        // scratch; moving between the two keeps what was already tried (no second restarts)
+        self.evac_at = None;
+        if heavy(m) && !heavy(was) {
+            self.shell_done = false;
+            self.igpu_tried.clear();
+            self.pref_failed.clear();
+        }
         if was == prefs::Mode::Ai {
             self.leave_ai();
         } else {
@@ -979,12 +1523,15 @@ impl Agent {
             self.check_bloat(); // a stricter mode acts now, not at the next minute
         }
         self.save_prefs();
+        self.sync_services(was);
         self.refresh_ui();
     }
 
     /// Relaunches what AI Workload closed and you want back (by each app's choice).
     fn leave_ai(&mut self) {
         let (started, stayed, failed) = aimode::relaunch(&self.cfg, &self.prefs);
+        // just relaunched by us: never restarted again as a "new" app
+        self.igpu_tried.extend(started.iter().map(|n| n.to_ascii_lowercase()));
         self.log.line(&format!("left AI Workload: relaunched {}; stayed closed {}", started.join(", "), stayed.join(", ")));
         for f in &failed {
             self.log.line(&format!("relaunch failed: {f}"));
@@ -1025,6 +1572,7 @@ impl Agent {
                 self.leave_ai();
                 self.summary = format!("AI Workload stopped: {e}");
                 self.save_prefs();
+                self.sync_services(prefs::Mode::Ai);
             }
         }
         self.apply();
@@ -1291,6 +1839,18 @@ impl Agent {
     /// Everything back to normal (on exit, sign-out, or --stop). Entries that fail stay in
     /// the journal for the next start.
     fn release_all(&mut self) {
+        let boosted: Vec<Thr> = self.boosted.drain(..).collect();
+        let n_boosted = boosted.len();
+        for b in boosted {
+            match act::unthrottle_pid(b.pid, b.create, b.prio, b.memp) {
+                Ok(()) | Err(OpenErr::Gone) => {}
+                Err(_) => self.boosted.push(b), // still High: stays in the journal for retry
+            }
+        }
+        if n_boosted > 0 {
+            let kept = self.boosted.len();
+            self.log.line(&format!("released {} processes from High priority ({kept} kept for retry)", n_boosted - kept));
+        }
         let n = self.throttled.len();
         let all: Vec<Thr> = self.throttled.drain(..).collect();
         for th in all {
@@ -1305,13 +1865,26 @@ impl Agent {
     }
 }
 
+/// Installers and updaters (you are waiting on them), and an AI app's own installer, which
+/// runs after the app exits so it is no longer in the app's protected tree
+/// (Bionic-1.2.5-3-win32-x64.exe updating Bionic.exe).
+fn never_slowed(cfg: &Config, name: &[u16]) -> bool {
+    let n = String::from_utf16_lossy(name).to_ascii_lowercase();
+    ["setup", "install", "unins", "update"].iter().any(|w| n.contains(w))
+        || cfg.ai.iter().any(|a| {
+            let a = a.to_ascii_lowercase();
+            let stem = a.trim_end_matches(".exe");
+            !stem.is_empty() && n.starts_with(stem)
+        })
+}
+
 /// Undoes a journal left by an agent that crashed or was killed. Entries that fail stay.
 fn restore_stale(journal: &PathBuf, log: &mut Log) {
     let Ok(text) = std::fs::read_to_string(journal) else { return };
     let (mut n, mut keep) = (0, String::new());
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
-        if f.len() < 5 || f[0] != "T" {
+        if f.len() < 5 || (f[0] != "T" && f[0] != "B") {
             continue;
         }
         if let (Ok(pid), Ok(create), Ok(prio), Ok(memp)) = (f[1].parse(), f[2].parse(), f[3].parse::<u32>(), f[4].parse::<u32>()) {
@@ -1332,7 +1905,7 @@ fn restore_stale(journal: &PathBuf, log: &mut Log) {
     } else {
         let _ = std::fs::write(journal, keep);
     }
-    log.line(&format!("released {n} processes left in efficiency mode by an earlier run"));
+    log.line(&format!("released {n} processes left in efficiency mode or at High priority by an earlier run"));
 }
 
 /// The owner of a UWP app's content: the first child window owned by another process.
@@ -1568,6 +2141,7 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
     let mut prefs = Prefs::load();
     if prefs.mode == prefs::Mode::Ai {
         prefs.mode = prefs::Mode::Normal; // never close everything at sign-in
+        let _ = prefs.save();
     }
     aimode::forget_all(); // a new session: what an earlier one closed isn't "closed" now
     let mut args = Vec::new();
@@ -1577,6 +2151,11 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
     snap.refresh()?;
     let session = snap.t.procs.iter().find(|p| p.pid == me).map_or(1, |p| p.session);
     log.line(&format!("started (pid {me}, session {session}, config {from})"));
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        if let Some(note) = crate::aisvc::stale_copy(&dir) {
+            log.line(&note);
+        }
+    }
     if let Some(pkg) = offload::packaged_ancestor(&snap) {
         log.line(&format!("warning: running inside {pkg}; iGPU preferences it sets are only seen by that app"));
     }
@@ -1618,6 +2197,13 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
             me,
             session,
             throttled: Vec::new(),
+            boosted: Vec::new(),
+            boost_skip: Vec::new(),
+            boost_fail: Vec::new(),
+            throttle_fail: Vec::new(),
+            games: Vec::new(),
+            ais: Vec::new(),
+            ac_noted: String::new(),
             skip: Vec::new(),
             fg,
             start: Instant::now(),
@@ -1648,6 +2234,15 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
             before_ai: prefs::Mode::Normal,
             fg_seen: Vec::new(),
             bloat_busy: false,
+            igpu_tried: Vec::new(),
+            pref_failed: Vec::new(),
+            evac_at: None,
+            shell_done: false,
+            svc_sig: None,
+            svc_pending: None,
+            task_missing: false,
+            ctx_err: String::new(),
+            live_err: String::new(),
             ticks: 0,
             ai_started: None,
             cpu_prev: Vec::new(),
@@ -1659,6 +2254,10 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
     });
     // first thing: background GPU work to the iGPU, then efficiency mode
     with_agent(|a| {
+        if !a.cfg.ai_services.is_empty() && (heavy(a.prefs.mode) || crate::aisvc::pending()) {
+            // Aggressive stops its services again; any other mode starts what a crash left stopped
+            a.run_sync_task(a.prefs.mode);
+        }
         a.register_hotkeys(a.prefs.hotkeys);
         if a.prefs.igpu {
             a.igpu_pass();
@@ -1684,11 +2283,18 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
         unsafe { UnhookWinEvent(hook) };
     }
     ui::tray_remove(hwnd);
+    let mut resync = false;
     with_agent(|a| {
         a.register_hotkeys(false);
         a.release_all();
+        resync = !a.cfg.ai_services.is_empty() && (heavy(a.prefs.mode) || crate::aisvc::pending());
         a.log.line("stopped");
     });
+    if resync {
+        // without the agent the task starts every service again (it checks our mutex)
+        unsafe { CloseHandle(mutex) };
+        with_agent(|a| a.run_sync_task(prefs::Mode::Normal));
+    }
     Ok("stopped".into())
 }
 
@@ -1883,6 +2489,23 @@ pub fn main(mut args: Vec<String>) -> i32 {
             },
             false,
         ),
+        Some("--ai-services") => {
+            // run by the elevated scheduled tasks (see aisvc.rs); results go to agent.log
+            let mut a = Vec::new();
+            let r = match args.get(1).map(String::as_str) {
+                Some("stop") => crate::load_config(&mut a).and_then(|(cfg, _)| crate::aisvc::stop(&cfg, None)),
+                Some("start") => crate::load_config(&mut a).and_then(|(cfg, _)| crate::aisvc::start(&cfg, &[])),
+                Some("sync") => crate::load_config(&mut a).and_then(|(cfg, _)| crate::aisvc::sync(&cfg)),
+                _ => Err(USAGE.into()),
+            };
+            let mut log = Log::open();
+            match &r {
+                Ok(lines) if lines.is_empty() => log.line("AI services: nothing to do"),
+                Ok(lines) => log.line(&format!("AI services: {}", lines.join(", "))),
+                Err(e) => log.line(&format!("AI services failed: {e}")),
+            }
+            (r.map(|l| l.join("\n")), false)
+        }
         Some("--ai-dry-run") => (ai_cli(true, None), true),
         Some("--ai-test") => (
             match args.get(1) {

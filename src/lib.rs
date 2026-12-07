@@ -6,6 +6,7 @@
 pub mod act;
 pub mod agent;
 pub mod aimode;
+pub mod aisvc;
 pub mod audio;
 pub mod gpu;
 pub mod json;

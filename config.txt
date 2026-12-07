@@ -39,12 +39,94 @@ K K K norestart  msedge.exe
 - - K            NVIDIA Broadcast.exe
 - T K            NZXT CAM.exe
 - T K norestart  cam_helper.exe
+# --- this laptop (Acer Predator). norestart = "Stay closed": Passive closes them once
+# unused 10 min and 150 MB+, Normal once unused 2 min, Aggressive after 30 s.
+K K K norestart  PredatorSense.exe          # UI only (635 MB): fan, turbo and lighting live in Acer's services
+K K K norestart  PredatorSenseLauncher.exe
+K K K norestart  ACCUserPS.exe              # Acer Care Center
+K K K norestart  AICO Out Painting.exe      # Acer AI extras
+K K K norestart  AICO Parallax Wallpaper.exe
+K K K norestart  AICO AC2S.exe
+K K K norestart  AICO 2 AC2S.exe
+K K K norestart  hermes.exe                 # Acer Jumpstart
+K K K norestart  JSRtMon2.exe
+K K K norestart  UEIPOOBECheck.exe          # Acer telemetry
+K K K norestart  KillerTray.exe
+K K K norestart  DSATray.exe                # Intel Driver & Support Assistant tray
+K K K norestart  IntelGraphicsSoftware.exe  # Intel graphics panel tray
+K K K norestart  jusched.exe                # Java updater
+K K K norestart  vctip.exe                  # Visual Studio telemetry
+K K K norestart  WidgetService.exe
+K K K norestart  CrossDeviceService.exe
+- K K norestart  PhoneExperienceHost.exe    # Phone Link
+- K K norestart  RobloxPlayerBeta.exe       # the --launch-to-tray copy; a game you play is busy, so it stays
 
 # [services]  passive normal aggressive  name      S = stop (restore starts it again), - = leave
 [services]
 - S S   WSearch
 - S S   SysMain
 - S S   DiagTrack
+
+# Background services AI Workload stops, all of them. Aggressive stops each one unless its
+# condition holds right now, and checks again whenever a game starts or exits:
+#   if game           kept while any game runs
+#   if xbox           kept while a Microsoft Store / Xbox game runs (Gaming Services, sign-in)
+#   if controller     kept while an Xbox-style controller is connected
+#   if running:<exe>  kept while that app runs (an exe name, no spaces: running:wallpaper64.exe)
+#   a|b               either one holds (if controller|xbox ...); no spaces around the |
+# The condition is a single word: everything after it on the line is the service name.
+# No condition: stopped in both. Passive and Normal start everything again.
+# Anti-cheat services (vgc, EasyAntiCheat, BEService, FACEITService) may only be listed with an
+# `if game` condition (alone or as `if game|running:<exe>`), never bare; never vgk, the driver.
+# Never list audio, Wi-Fi/network connectivity, Bluetooth, display, Defender or Windows Update.
+# Network *discovery* services (SSDPSRV, Bonjour) are fine to stop.
+# Needs the elevated task, registered once as admin: kill-optimizer ai-services install
+# One service name per line (the short name from services.msc); Name* matches by prefix
+# (the * only at the end, with at least 3 characters before it: a bare * would match every service).
+[ai-services]
+WSearch
+SysMain
+XtuService
+ESRV_SVC_QUEENCREEK
+IntelGraphicsSoftwareService
+DSAService
+PresentMonSharedService
+NvContainerLocalSystem
+Killer*
+if xbox GamingServices
+if xbox GamingServicesNet
+if xbox XblAuthManager
+if game|controller|xbox XboxService
+if game|controller|xbox GameInputRedistService
+GooglePlayGamesServices*
+ClickToRunSvc
+LGHUBUpdaterService
+logi_lamparray_service
+if running:wallpaper64.exe Wallpaper Engine Service
+Bonjour Service
+MorphoPixyService
+AcerPixyService
+AcerGAICameraService
+AcerARTAIMMXService
+AcerARTAIMMXDriverService
+WSAIFabricSvc
+whesvc
+DPS
+WdiSystemHost
+PcaSvc
+CDPSvc
+lfsvc
+PhoneSvc
+SSDPSRV
+Spooler
+StiSvc
+# anti-cheat: left alone while a game (or its launcher) runs; stopped through the
+# service manager otherwise, so no handle to the anti-cheat is ever opened
+if game|running:riotclientservices.exe vgc
+if game EasyAntiCheat
+if game EasyAntiCheat_EOS
+if game BEService
+if game|running:faceit.exe FACEITService
 
 # Never touched, in any mode.
 [protect]
@@ -103,6 +185,13 @@ lghub_system_tray.exe
 RazerAppEngine.exe
 PowerToys.exe
 PowerToys.KeyboardManagerEngine.exe
+AutoHideMouseCursor_x64.exe
+HuionTablet.exe
+HuionTabletCore.exe
+HuionServer.exe
+# laptop power and thermals (Intel DTT, Endurance Gaming)
+ipf_helper.exe
+EnduranceGamingProcess.exe
 # real-time audio and capture: never slowed down
 NVIDIA Broadcast.exe
 AMDNoiseSuppression.exe
@@ -166,6 +255,8 @@ qt RadeonSoftware.exe
 # Run it from a normal terminal: inside a packaged app's process tree (e.g. Claude Desktop)
 # Windows redirects the registry writes into that app's private copy, where nothing sees them.
 [offload]
+SnippingTool.exe
+ScreenClippingHost.exe
 steam.exe
 Code.exe
 RadeonSoftware.exe
@@ -186,8 +277,6 @@ CurseForge.exe
 # The agent (opti-loader) never moves these to the iGPU, even when they run windowless
 # in the background: capture, AI and creative apps that need the discrete GPU when you use them.
 [keep-gpu]
-SnippingTool.exe
-ScreenClippingHost.exe
 NVIDIA Overlay.exe
 ShareX.exe
 obs64.exe
@@ -231,6 +320,8 @@ cam_helper.exe
 FanControl.exe
 MSIAfterburner.exe
 RTSS.exe
+AQAUserPS.exe
+OpenRGB.exe
 
 # "Relaunch apps" brings these back after AI Workload, plus any app that had a window open...
 [relaunch]

@@ -317,6 +317,52 @@ pub(crate) fn unthrottle_pid(pid: u32, create: i64, prio: u32, memp: u32) -> Res
     if ok { Ok(()) } else { Err(OpenErr::Other(unsafe { GetLastError() })) }
 }
 
+pub(crate) const HIGH_PRIORITY_CLASS: u32 = 0x0080;
+const REALTIME_PRIORITY_CLASS: u32 = 0x0100;
+
+/// Top priority for a game or AI process: High priority class, EcoQoS forced off, normal
+/// memory priority. Never Realtime: without admin Windows silently makes it High anyway, and
+/// a realtime game or LLM saturating the P-cores starves input, audio and the compositor.
+/// Returns the previous (priority class, memory priority) for `unthrottle_pid`; None when the
+/// process already runs at Realtime (left alone). If a step fails after an earlier one took
+/// effect, the earlier ones are put back before the Err: the caller records only successes, so
+/// nothing else would ever undo them.
+pub(crate) fn boost_pid(pid: u32, create: i64) -> Result<Option<(u32, u32)>, OpenErr> {
+    let h = open(pid, create, PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION)?;
+    let prio = unsafe { GetPriorityClass(h.0) };
+    if prio == REALTIME_PRIORITY_CLASS {
+        return Ok(None);
+    }
+    let mut memp = MEMORY_PRIORITY_NORMAL;
+    unsafe { GetProcessInformation(h.0, PROCESS_MEMORY_PRIORITY, (&mut memp as *mut u32).cast(), 4) };
+    // EcoQoS as it is now; unreadable: Windows' own choice, like `unthrottle_pid`
+    let mut eco = PowerThrottling { version: 1, control: 0, state: 0 };
+    if unsafe { GetProcessInformation(h.0, PROCESS_POWER_THROTTLING, (&mut eco as *mut PowerThrottling).cast(), 12) } == 0 {
+        eco = PowerThrottling { version: 1, control: 0, state: 0 };
+    }
+    eco.version = 1;
+    let fast = PowerThrottling { version: 1, control: 1, state: 0 };
+    let normal = MEMORY_PRIORITY_NORMAL;
+    unsafe {
+        if SetProcessInformation(h.0, PROCESS_POWER_THROTTLING, (&fast as *const PowerThrottling).cast(), 12) == 0 {
+            return Err(OpenErr::Other(GetLastError())); // nothing changed yet
+        }
+        let undo_eco = || SetProcessInformation(h.0, PROCESS_POWER_THROTTLING, (&eco as *const PowerThrottling).cast(), 12);
+        if SetPriorityClass(h.0, HIGH_PRIORITY_CLASS) == 0 {
+            let e = GetLastError(); // read before the undo calls overwrite it
+            undo_eco();
+            return Err(OpenErr::Other(e));
+        }
+        if SetProcessInformation(h.0, PROCESS_MEMORY_PRIORITY, (&normal as *const u32).cast(), 4) == 0 {
+            let e = GetLastError();
+            SetPriorityClass(h.0, prio);
+            undo_eco();
+            return Err(OpenErr::Other(e));
+        }
+    }
+    Ok(Some((prio, memp)))
+}
+
 /// The process's (priority class, memory priority), if it can be read.
 pub(crate) fn priorities_of(pid: u32, create: i64) -> Option<(u32, u32)> {
     let h = open(pid, create, PROCESS_QUERY_INFORMATION).ok()?;
@@ -842,7 +888,15 @@ pub fn igpu_restart(
         // Non-Chromium apps move through the Windows preference instead.
         if m.via == Via::Plain {
             match crate::offload::ensure(&exe) {
-                Ok(crate::offload::Ensured::Set | crate::offload::Ensured::Already) => {}
+                Ok(crate::offload::Ensured::Set) => {
+                    // the same trail discover keeps, so the preference can be undone
+                    let _ = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(journal_path().with_file_name("agent-igpu.txt"))
+                        .and_then(|mut f| writeln!(f, "{exe}"));
+                }
+                Ok(crate::offload::Ensured::Already) => {}
                 Ok(crate::offload::Ensured::UserChoice) => {
                     out.failed.push(format!("restart {name}: you chose another GPU for it in Windows settings; left alone"));
                     continue;
