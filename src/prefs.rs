@@ -8,14 +8,18 @@ use std::path::PathBuf;
 /// Each mode does what the one before it does, and more. The iGPU move runs in all of them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
-    /// Closes heavy bloat you haven't used for a while (your "Stay closed" apps); slows nothing.
+    /// Kills the heaviest bloat you aren't using (your "Stay closed" apps, 150 MB+, unused
+    /// 10 min); slows nothing.
     Passive,
-    /// Passive, plus every background app in efficiency mode; the app in front runs free.
+    /// Kills all bloat unused 2 min, and keeps background apps in efficiency mode; the app in
+    /// front runs free.
     Normal,
-    /// Normal at idle priority with background apps' memory trimmed; bloat goes sooner.
+    /// Normal, plus kills any app unused 5 min (Discord while you play) and bloat after 30 s;
+    /// background apps' memory is trimmed.
     Aggressive,
-    /// Pauses every app except Windows, the AI apps and your "Never close" apps (closing the
-    /// ones that hold the discrete GPU's memory); leaving it resumes them.
+    /// Kills every app except Windows, the AI apps and your "Never close" apps at once, then
+    /// anything that starts by itself; apps you open by hand stay. Leaving it relaunches what
+    /// you want back.
     Ai,
 }
 
@@ -40,11 +44,15 @@ impl Mode {
     pub fn slows(self) -> bool {
         self != Mode::Passive
     }
-    /// Idle bloat: closed after this many seconds unused and from this many MB.
-    pub fn bloat_rule(self) -> (u64, u64) {
-        if self == Mode::Aggressive { (120, 50) } else { (600, 150) }
-    }
-}
+    /// What this mode's sweep closes, among apps you're not using: (bloat unused this many
+    /// seconds, bloat from this many MB, any other app unused this many seconds).
+    pub fn sweep(self) -> (u64, u64, Option<u64>) {
+        match self {
+            Mode::Passive => (600, 150, None),
+            Mode::Normal | Mode::Ai => (120, 0, None),
+            Mode::Aggressive => (30, 0, Some(300)),
+        }
+    }}
 
 /// What the modes do with one app.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -90,7 +98,7 @@ pub struct Prefs {
     pub igpu: bool,
     /// Close idle "Stay closed" apps (every mode).
     pub bloat: bool,
-    /// AI Workload pauses (or closes) games too.
+    /// AI Workload closes games too.
     pub ai_closes_games: bool,
     pub hotkeys: bool,
     /// (lowercase exe name, choice); apps you or Claude changed.
@@ -186,7 +194,7 @@ impl Prefs {
     pub fn save(&self) -> Result<(), String> {
         let b = |v: bool| if v { "on" } else { "off" };
         let mut s = format!(
-            "# Opti-Offloader settings (written by the app)\nmode={}\nsignin={}\nigpu={}\nclose_bloat={}\nai_closes_games={}\nhotkeys={}\n\n[apps]\n",
+            "# Opti-Loader settings (written by the app)\nmode={}\nsignin={}\nigpu={}\nclose_bloat={}\nai_closes_games={}\nhotkeys={}\n\n[apps]\n",
             self.mode.key(), b(self.signin), b(self.igpu), b(self.bloat), b(self.ai_closes_games), b(self.hotkeys)
         );
         for (name, c) in &self.apps {

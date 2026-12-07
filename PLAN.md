@@ -219,8 +219,8 @@ A moved app keeps about 20-30 MB of presentation surfaces on the GPU that drives
 
 Asked for: an executable that starts at sign-in. First thing, it forces everything non-essential to the iGPU and puts it in efficiency mode, so VRAM and RAM go to what matters. Only foreground apps use resources freely.
 
-- **`opti-offloader.exe`:** a second binary over the same library (`src/lib.rs`, `src/agent.rs`), built windowless (`windows_subsystem = "windows"`), so no console flashes at sign-in.
-  - **Install:** `--install` copies it, the CLI and the config to `%LOCALAPPDATA%\Programs\Opti-Offloader`, writes HKCU `Run\OptiOffloader` and starts it with Explorer as parent. Run from inside Claude's container, it reruns itself outside first, because writes to AppData and the registry would otherwise land in Claude's private copy (measured: the `Kill-Optimizer` folder written from Claude's shell doesn't exist outside it).
+- **`opti-loader.exe`:** a second binary over the same library (`src/lib.rs`, `src/agent.rs`), built windowless (`windows_subsystem = "windows"`), so no console flashes at sign-in.
+  - **Install:** `--install` copies it, the CLI and the config to `%LOCALAPPDATA%\Programs\Opti-Loader`, writes HKCU `Run\OptiLoader` and starts it with Explorer as parent. Run from inside Claude's container, it reruns itself outside first, because writes to AppData and the registry would otherwise land in Claude's private copy (measured: the `Kill-Optimizer` folder written from Claude's shell doesn't exist outside it).
   - **Other commands:** `--stop` and `--uninstall` release everything. `--for <s>` is for tests.
 - **iGPU pass** at start, then at 30 s, 90 s, 3 min and 5 min (apps that start late at sign-in), then discovery every 10 min.
   - It restarts the `[igpu]` apps still on the 5080.
@@ -290,7 +290,7 @@ Asked for: an executable that starts at sign-in. First thing, it forces everythi
 Asked for: settings, per-app customization, a SUPER aggressive "AI Mode" that closes everything except the system and Bionic, and a "Relaunch apps" button that brings back apps like Discord, Claude and Zen but not bloat like CurseForge.
 
 - **`src/ui.rs`: the tray icon and flyout,** native Win32 per `.impeccable/surfaces/src-ui-rs.md`.
-  - **Tray icon:** a ✻ generated at runtime: clay in Efficient, a clay disc in AI Mode, grey when Off. Tooltip "Opti-Offloader · mode · N apps slowed". Right-click opens a menu.
+  - **Tray icon:** a ✻ generated at runtime: clay in Efficient, a clay disc in AI Mode, grey when Off. Tooltip "Opti-Loader · mode · N apps slowed". Right-click opens a menu.
   - **Flyout (360x460):**
     - header and session caption;
     - an Off / Efficient / AI Mode segmented control with the clay pill;
@@ -322,7 +322,7 @@ Asked for: settings, per-app customization, a SUPER aggressive "AI Mode" that cl
 
 Asked for: "Opus review of apps if there's a connection to the internet and a valid MCP to Claude Code".
 
-- **`src/mcp.rs`:** `opti-offloader --mcp` is a stdio MCP server (initialize, tools/list, tools/call, ping) with two tools:
+- **`src/mcp.rs`:** `opti-loader --mcp` is a stdio MCP server (initialize, tools/list, tools/call, ping) with two tools:
   - `list_apps`: the Apps page's list with path (user folder hidden), running, window, MB, choice and who set it (you, config, claude, default);
   - `set_app_choices`: every decision in one call. The first version took one call per app, and each tool call is a full model turn.
 - **"Review with Claude"** (Apps page) checks for Claude Code (PATH, then `~\.local\bin`) and a TCP connection to api.anthropic.com. It then runs `claude -p --model opus --effort medium --tools "" --restricted --strict-mcp-config` with only this server, on a worker thread, with a 5-minute limit.

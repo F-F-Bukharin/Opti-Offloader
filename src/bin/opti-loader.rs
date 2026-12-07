@@ -1,4 +1,4 @@
-//! opti-offloader.exe: the windowless agent (no console window at sign-in).
+//! opti-loader.exe: the windowless agent (no console window at sign-in).
 #![windows_subsystem = "windows"]
 
 fn main() {

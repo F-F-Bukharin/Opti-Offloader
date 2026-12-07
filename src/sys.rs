@@ -77,6 +77,8 @@ pub struct Proc {
     pub private: u64,
     /// Terminal-services session (0 = services).
     pub session: u32,
+    /// CPU time used so far, user + kernel, in 100 ns units.
+    pub cpu: i64,
     name_off: u32,
     name_len: u32,
 }
@@ -97,7 +99,7 @@ impl Table {
     pub fn push(&mut self, pid: u32, ppid: u32, create: i64, private: u64, name: &[u16]) {
         let name_off = self.names.len() as u32;
         self.names.extend_from_slice(name);
-        self.procs.push(Proc { pid, ppid, create, private, session: 0, name_off, name_len: name.len() as u32 });
+        self.procs.push(Proc { pid, ppid, create, private, session: 0, cpu: 0, name_off, name_len: name.len() as u32 });
     }
 
     pub fn name(&self, i: usize) -> &[u16] {
@@ -150,6 +152,7 @@ impl Snapshot {
             self.t.push(h.pid as u32, h.ppid as u32, h.create_time, h.private_pages as u64, name);
             if let Some(last) = self.t.procs.last_mut() {
                 last.session = h.session;
+                last.cpu = h.user_time + h.kernel_time;
             }
             if h.next == 0 {
                 break;

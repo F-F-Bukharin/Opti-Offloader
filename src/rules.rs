@@ -89,9 +89,6 @@ pub struct Config {
     pub relaunch: Vec<Box<str>>,
     /// ...and never these (bloat), even if they had a window open.
     pub no_relaunch: Vec<Box<str>>,
-    /// AI Workload closes these instead of pausing them (a paused app with a global
-    /// keyboard/mouse hook makes every key press wait for the hook to time out).
-    pub no_pause: Vec<Box<str>>,
 }
 
 /// Split off the first whitespace-separated token.
@@ -123,7 +120,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
         }
         if line.starts_with('[') && line.ends_with(']') {
             section = match &line[1..line.len() - 1] {
-                s @ ("apps" | "protect" | "ai" | "ai-protect" | "game-paths" | "not-games" | "services" | "offload" | "igpu" | "keep-gpu" | "launchers" | "essential" | "relaunch" | "no-relaunch" | "no-pause") => s,
+                s @ ("apps" | "protect" | "ai" | "ai-protect" | "game-paths" | "not-games" | "services" | "offload" | "igpu" | "keep-gpu" | "launchers" | "essential" | "relaunch" | "no-relaunch") => s,
                 other => return Err(format!("config line {}: unknown section [{}]", n + 1, other)),
             };
             continue;
@@ -179,7 +176,6 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "essential" => c.essential.push(lower()),
             "relaunch" => c.relaunch.push(lower()),
             "no-relaunch" => c.no_relaunch.push(lower()),
-            "no-pause" => c.no_pause.push(lower()),
             "igpu" => {
                 let (flag, rest) = token(line);
                 let (via, name) = match flag {
@@ -359,7 +355,7 @@ mod tests {
         assert!(c.igpu.iter().any(|(n, v)| &**n == "zen.exe" && *v == Via::Plain));
         assert!(c.igpu.iter().any(|(n, v)| &**n == "radeonsoftware.exe" && *v == Via::QtEnv));
         assert!(!c.igpu.iter().any(|(n, _)| &**n == "claude.exe"), "never restart the Claude app this tool may run in");
-        assert!(c.no_pause.iter().any(|x| &**x == "discord.exe"));
+        assert!(c.relaunch.iter().any(|x| &**x == "wallpaper64.exe"));
         assert!(c.no_relaunch.iter().any(|x| &**x == "deadlock-mod-manager.exe"));
     }
 

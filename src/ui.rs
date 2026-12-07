@@ -1,4 +1,4 @@
-//! Tray icon and the Opti-Offloader window (native Win32, no web runtime). Direction contract:
+//! Tray icon and the Opti-Loader window (native Win32, no web runtime). Direction contract:
 //! `.impeccable/surfaces/src-ui-rs.md` (Claude x Windows): Windows owns the structure,
 //! Claude owns the voice. Owner-drawn real BUTTON controls (Tab, Enter/Space, Esc hides),
 //! sizes scale with the window DPI, theme follows the Windows app theme, High Contrast
@@ -41,7 +41,7 @@ pub const SETTING_LABELS: [&str; 5] = [
     "Start at sign-in",
     "Move background apps to the iGPU",
     "Close idle bloat (your Stay closed apps)",
-    "AI Workload also pauses games",
+    "AI Workload also closes games",
     "Hotkeys: Ctrl+Alt+F9 and F12",
 ];
 /// 200 + visible slot: the Apps page rows; the agent gets the app index in lParam.
@@ -835,15 +835,15 @@ pub fn tray_menu(owner: isize, mode: Mode, relaunchable: usize) -> usize {
     };
     let check = |on: bool| if on { 0x8 } else { 0 }; // MF_CHECKED
     let ai = mode == Mode::Ai;
-    add(0, CMD_OPEN, "Open Opti-Offloader");
+    add(0, CMD_OPEN, "Open Opti-Loader");
     add(0x800, 0, ""); // separator
     add(check(mode == Mode::Passive), CMD_MODE_PASSIVE, "Passive");
     add(check(mode == Mode::Normal), CMD_MODE_NORMAL, "Normal");
     add(check(mode == Mode::Aggressive), CMD_MODE_AGGRESSIVE, "Aggressive");
-    add(check(ai), CMD_MODE_AI, "AI Workload (pause everything but AI)");
+    add(check(ai), CMD_MODE_AI, "AI Workload (close everything but AI)");
     add(0x800, 0, "");
     if ai {
-        add(0, CMD_RELAUNCH, "Resume apps");
+        add(0, CMD_RELAUNCH, "Relaunch apps (end AI Workload)");
     } else {
         add(if relaunchable > 0 { 0 } else { 0x1 }, CMD_RELAUNCH, "Relaunch apps"); // MF_GRAYED
     }
@@ -887,7 +887,7 @@ const SUMMARY_TOP: i32 = 138;
 const LIST_TOP: i32 = 202;
 
 pub fn init(owner: isize) {
-    let class = wide("OptiOffloaderFlyout");
+    let class = wide("OptiLoaderFlyout");
     let wc = WndClass {
         style: CS_DROPSHADOW,
         proc_: flyout_proc,
@@ -901,7 +901,7 @@ pub fn init(owner: isize) {
         name: class.as_ptr(),
     };
     unsafe { RegisterClassW(&wc) };
-    let title = wide("Opti-Offloader");
+    let title = wide("Opti-Loader");
     // unowned with WS_EX_APPWINDOW: a taskbar button; WS_SYSMENU | WS_MINIMIZEBOX let a
     // click on that button minimise and restore it
     let hwnd = unsafe {
@@ -1181,7 +1181,7 @@ fn layout(u: &mut Ui) {
     }
     if col_x(u, Page::Main).is_some() {
         // the accessible name follows the label
-        set_text(button(u, CMD_RELAUNCH), if u.view.mode == Mode::Ai { "Resume apps" } else { "Relaunch apps" });
+        set_text(button(u, CMD_RELAUNCH), "Relaunch apps");
     }
     unsafe { InvalidateRect(u.hwnd, null(), 0) };
     for &(_, h) in &u.buttons {
@@ -1486,7 +1486,7 @@ fn paint_main(u: &Ui, dc: isize, x0: i32, cw: i32, ch: i32) {
     let (l, r) = (x0 + PAD, x0 + cw - PAD);
     // the compact header keeps room for Apps, Settings, expand and close
     let title_r = if u.full { r } else { W - 186 };
-    text_out(dc, "Opti-Offloader", &mut Rect { l: p(l), t: p(16), r: p(title_r), b: p(36) }, u.fonts.bold, pal.text, DT_SINGLELINE | DT_END_ELLIPSIS);
+    text_out(dc, "Opti-Loader", &mut Rect { l: p(l), t: p(16), r: p(title_r), b: p(36) }, u.fonts.bold, pal.text, DT_SINGLELINE | DT_END_ELLIPSIS);
     text_out(dc, &u.view.caption, &mut Rect { l: p(l), t: p(38), r: p(r), b: p(54) }, u.fonts.cap, pal.muted, DT_SINGLELINE | DT_END_ELLIPSIS);
     // segmented control outline (the AI Workload bar under it draws its own)
     round_rect(dc, &Rect { l: p(l) - 1, t: p(62) - 1, r: p(r) + 1, b: p(94) + 1 }, pal.base, pal.line, p(4));
@@ -1527,7 +1527,7 @@ fn paint_main(u: &Ui, dc: isize, x0: i32, cw: i32, ch: i32) {
         hline(dc, p(l), p(r), p(y + 32), pal.line, d);
     }
     if u.view.rows.is_empty() {
-        text_out(dc, "Nothing paused, slowed or closed right now.", &mut Rect { l: p(l), t: p(top), r: p(r), b: p(top + 32) }, u.fonts.text, pal.subtle, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        text_out(dc, "Nothing slowed or closed right now.", &mut Rect { l: p(l), t: p(top), r: p(r), b: p(top + 32) }, u.fonts.text, pal.subtle, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     } else if more {
         let y = top + 32 * shown as i32;
         let s = fmt_in(&mut buf, format_args!("and {} more", u.view.rows.len() - shown));
@@ -1637,7 +1637,7 @@ fn draw_item(u: &Ui, di: &DrawItem) {
                 } else {
                     pal.clay
                 };
-                (bg, bg, pal.on_clay, u.fonts.bold, "\u{273B} AI Workload \u{00B7} everything else paused")
+                (bg, bg, pal.on_clay, u.fonts.bold, "\u{273B} AI Workload \u{00B7} everything else closed")
             } else if disabled {
                 (pal.base, pal.line, pal.subtle, u.fonts.text, "\u{273B} AI Workload")
             } else {
@@ -1672,7 +1672,7 @@ fn draw_item(u: &Ui, di: &DrawItem) {
             text_out(dc, glyph, &mut rc.clone(), u.fonts.icon, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         CMD_RELAUNCH => {
-            let base = if u.view.mode == Mode::Ai { "Resume apps" } else { "Relaunch apps" };
+            let base = "Relaunch apps";
             let mut buf = [0u8; 48];
             let label = if u.view.relaunchable > 0 { fmt_in(&mut buf, format_args!("{base} ({})", u.view.relaunchable)) } else { base };
             if disabled {

@@ -1,6 +1,6 @@
 //! Claude Opus reviews your apps through MCP.
 //!
-//! `opti-offloader --mcp` is a stdio MCP server with two tools: `list_apps` (your apps, what
+//! `opti-loader --mcp` is a stdio MCP server with two tools: `list_apps` (your apps, what
 //! the modes do with each, who decided) and `set_app_choices` (apps, choices, reasons).
 //! "Review with Claude" runs Claude Code headless on Opus with only this server attached
 //! (`claude -p --model opus --tools "" --restricted --strict-mcp-config --mcp-config ...`):
@@ -18,11 +18,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const TOOLS: &str = r#"{"tools":[
-{"name":"list_apps","description":"The apps on this PC that Opti-Offloader's modes can pause or close, with the choice for each now. Fields: exe, path (user folder hidden), running, window (has a visible window), mb (private memory), choice (auto|relaunch|stay_closed|never_close), set_by (you|config|claude|default; you and config are the user's own decisions).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
-{"name":"set_app_choices","description":"Sets the choice for apps, all in one call. never_close: never paused or closed. relaunch: paused by AI Workload, and restarted if it ever had to be closed. stay_closed: closed automatically whenever it has not been the app in front for 10 minutes, and never restarted. auto: back to the default (paused by AI Workload, restarted only if it had a window). Apps with set_by=you or set_by=config are left as they are.","inputSchema":{"type":"object","properties":{"choices":{"type":"array","items":{"type":"object","properties":{"exe":{"type":"string","description":"exe file name exactly as list_apps gives it"},"choice":{"type":"string","enum":["relaunch","stay_closed","never_close","auto"]},"why":{"type":"string","description":"the reason, under 12 words"}},"required":["exe","choice","why"],"additionalProperties":false}}},"required":["choices"],"additionalProperties":false}}
+{"name":"list_apps","description":"The apps on this PC that Opti-Loader's modes can kill, with the choice for each now. Fields: exe, path (user folder hidden), running, window (has a visible window), mb (private memory), choice (auto|relaunch|stay_closed|never_close), set_by (you|config|claude|default; you and config are the user's own decisions).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+{"name":"set_app_choices","description":"Sets the choice for apps, all in one call. never_close: never killed. relaunch: killed when unused (Aggressive, AI Workload), restarted afterwards. stay_closed: killed whenever it has not been the app in front for a few minutes, never restarted. auto: back to the default (killed like relaunch, restarted only if it had a window). Apps with set_by=you or set_by=config are left as they are.","inputSchema":{"type":"object","properties":{"choices":{"type":"array","items":{"type":"object","properties":{"exe":{"type":"string","description":"exe file name exactly as list_apps gives it"},"choice":{"type":"string","enum":["relaunch","stay_closed","never_close","auto"]},"why":{"type":"string","description":"the reason, under 12 words"}},"required":["exe","choice","why"],"additionalProperties":false}}},"required":["choices"],"additionalProperties":false}}
 ]}"#;
 
-pub const PROMPT: &str = "You are reviewing the apps on this Windows PC for Opti-Offloader. Its AI Workload mode pauses every app except Windows, the local AI app (LM Studio) and apps marked never_close (closing the few that hold GPU memory), so the AI model gets all the memory; leaving it resumes them. Every mode also closes apps marked stay_closed whenever they have not been in front for 10 minutes, so stay_closed is only for heavy bloat the user would never miss open. Call list_apps once, then call set_app_choices once with every app you are confident about: never_close for software whose closing breaks hardware control, input, audio, cooling, security or system functions (fan or pump controllers, mouse/keyboard/headset software, audio routing, antivirus, VPNs); relaunch for apps the user actively uses (chat, browsers, editors, music, game launchers, sync clients); stay_closed only for standalone updaters, vendor bloat and launchers nobody keeps open on purpose (never for wallpaper, RGB, sync or chat apps, or for helpers another app started); leave everything else out. Leave out apps with set_by=you or set_by=config (the user decided those) and apps you don't recognize. Keep each why under 12 words. Finish with one sentence saying how many apps you set.";
+pub const PROMPT: &str = "You are reviewing the apps on this Windows PC for Opti-Loader. Its modes kill apps the user is not using: every mode kills apps marked stay_closed once they have not been in front for a few minutes (so stay_closed is only for heavy bloat the user would never miss open); Aggressive also kills any other app unused for 5 minutes; AI Workload kills every app except Windows, the local AI app (LM Studio) and apps marked never_close, so the AI model gets all the memory, and relaunches the apps marked relaunch when it ends. Call list_apps once, then call set_app_choices once with every app you are confident about: never_close for software whose closing breaks hardware control, input, audio, cooling, security or system functions (fan or pump controllers, mouse/keyboard/headset software, audio routing, antivirus, VPNs); relaunch for apps the user actively uses (chat, browsers, editors, music, game launchers, sync clients); stay_closed only for standalone updaters, vendor bloat and launchers nobody keeps open on purpose (never for wallpaper, RGB, sync or chat apps, or for helpers another app started); leave everything else out. Leave out apps with set_by=you or set_by=config (the user decided those) and apps you don't recognize. Keep each why under 12 words. Finish with one sentence saying how many apps you set.";
 
 pub fn review_path() -> PathBuf {
     crate::act::journal_path().with_file_name("claude-review.txt")
@@ -90,7 +90,7 @@ fn list_apps() -> Result<String, String> {
     }
     names.retain(|n| {
         let w: Vec<u16> = n.encode_utf16().collect();
-        !Config::listed(&cfg.ai, &w) && n != "opti-offloader.exe" && n != "kill-optimizer.exe"
+        !Config::listed(&cfg.ai, &w) && !["opti-loader.exe", "opti-offloader.exe", "kill-optimizer.exe"].contains(&n.as_str())
     });
     let mut out = Vec::new();
     for n in &names {
@@ -165,7 +165,7 @@ fn tool_result(text: &str, error: bool) -> String {
     format!("{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"isError\":{error}}}", json::quote(text))
 }
 
-/// `opti-offloader --mcp`: serves MCP over stdin/stdout until stdin closes.
+/// `opti-loader --mcp`: serves MCP over stdin/stdout until stdin closes.
 pub fn serve() -> i32 {
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
@@ -182,7 +182,7 @@ pub fn serve() -> i32 {
             "initialize" => {
                 let pv = msg.get("params").and_then(|p| p.get("protocolVersion")).and_then(Json::str).unwrap_or("2025-06-18");
                 Some(Ok(format!(
-                    "{{\"protocolVersion\":{},\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"opti-offloader\",\"version\":\"{}\"}}}}",
+                    "{{\"protocolVersion\":{},\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"opti-loader\",\"version\":\"{}\"}}}}",
                     json::quote(pv),
                     env!("CARGO_PKG_VERSION")
                 )))

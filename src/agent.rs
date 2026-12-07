@@ -1,4 +1,4 @@
-//! The windowless agent behind `opti-offloader.exe`. Runs at sign-in and:
+//! The windowless agent behind `opti-loader.exe`. Runs at sign-in and:
 //! 1. first moves background GPU work to the iGPU: restarts the [igpu] apps still on the
 //!    discrete GPU, and gives windowless background apps that touch the discrete GPU the
 //!    Windows "power saving GPU" preference (they start on the iGPU from then on);
@@ -7,7 +7,7 @@
 //!    - Normal adds efficiency mode (EcoQoS, below-normal priority, low memory priority) for
 //!      every non-essential process except the app in front, which runs free;
 //!    - Aggressive slows to idle priority, trims memory, and closes bloat after 2 min;
-//!    - AI Workload pauses every app but Windows, the AI apps and "Never close" apps.
+//!    - AI Workload closes every app but Windows, the AI apps and "Never close" apps.
 //!    A foreground hook flips efficiency mode on every app switch; a 15 s sweep catches new
 //!    processes. Games, AI apps (and everything they started), system and real-time audio
 //!    or capture apps are never slowed.
@@ -114,9 +114,9 @@ const MB_ICONINFORMATION: u32 = 0x40;
 const MB_ICONERROR: u32 = 0x10;
 const PRIORITY_ABOVE_NORMAL: [u32; 3] = [0x8000, 0x0080, 0x0100]; // above normal, high, realtime
 
-const CLASS: &str = "OptiOffloaderAgent";
-const APP: &str = "Opti-Offloader";
-const RUN_NAME: &str = "OptiOffloader";
+const CLASS: &str = "OptiLoaderAgent";
+const APP: &str = "Opti-Loader";
+const RUN_NAME: &str = "OptiLoader";
 const TIMER_SWEEP: usize = 1;
 const TIMER_STOP: usize = 2;
 const TIMER_FG: usize = 3;
@@ -230,9 +230,20 @@ struct Agent {
     before_ai: prefs::Mode,
     /// (lowercase exe name, last time it was the app in front): idle bloat is what isn't here.
     fg_seen: Vec<(String, Instant)>,
-    /// The idle-bloat worker is closing apps.
+    /// The sweep's worker is closing apps.
     bloat_busy: bool,
     ticks: u32,
+    /// When AI Workload finished its first pass: apps that start by themselves after it die.
+    ai_started: Option<Instant>,
+    /// CPU time per exe name at the last sweep, and when, for `busy_names`.
+    cpu_prev: Vec<(String, i64)>,
+    cpu_at: Instant,
+    /// Exe names over 5% of a core since the last sweep: in use, never killed as unused.
+    busy_names: Vec<String>,
+    /// (lowercase exe name, when) of recent sweep kills, and the names something keeps
+    /// restarting (killed 3 times in 10 min): those are left alone for this session.
+    kills: Vec<(String, Instant)>,
+    given_up: Vec<String>,
 }
 
 thread_local! {
@@ -360,9 +371,9 @@ impl Agent {
     }
 
     /// Efficiency mode for every non-essential process except the foreground app (Normal and
-    /// up; Aggressive at idle priority with memory trimmed).
+    /// up; Aggressive also trims their memory).
     fn apply(&mut self) {
-        let idle = self.prefs.mode == prefs::Mode::Aggressive;
+        let trim = self.prefs.mode == prefs::Mode::Aggressive;
         // fresh in every mode: Passive's bloat check and the foreground record read it too
         if !self.refresh() {
             return;
@@ -436,7 +447,7 @@ impl Agent {
                     continue;
                 }
             }
-            match act::throttle_pid(p.pid, p.create, idle) {
+            match act::throttle_pid(p.pid, p.create, trim) {
                 Ok((prio, memp)) => {
                     // inherited from a slowed parent: its real state is normal
                     let (prio, memp) = if inherited((prio, memp)) { (NORMAL, 5) } else { (prio, memp) };
@@ -610,8 +621,10 @@ impl Agent {
         }
         self.apply();
         self.note_fg();
+        self.note_cpu();
         self.ticks = self.ticks.wrapping_add(1);
-        if self.ticks % BLOAT_EVERY == 0 {
+        // Aggressive and AI Workload look every sweep (15 s), the others every minute
+        if matches!(self.prefs.mode, prefs::Mode::Aggressive | prefs::Mode::Ai) || self.ticks % BLOAT_EVERY == 0 {
             self.check_bloat();
         }
     }
@@ -647,7 +660,7 @@ impl Agent {
     }
 
     /// Saves settings. AI Workload is saved as the mode before it: a restart never starts
-    /// paused, and comes back to what you had.
+    /// in AI Workload, and comes back to what you had.
     fn save_prefs(&self) {
         let r = if self.prefs.mode == prefs::Mode::Ai {
             let mut p = self.prefs.clone();
@@ -672,54 +685,105 @@ impl Agent {
         }
     }
 
-    /// Idle bloat: "Stay closed" apps that weren't in front for a while are closed on a
-    /// worker thread (Restart Manager can take seconds). A cheap pass over our own snapshot
-    /// first, so the worker only starts when such an app is running.
+    /// Which exe names are busy on the CPU: over 5% of one core since the last sweep (a
+    /// download, a build, Claude working). Busy apps count as in use, whatever is in front.
+    fn note_cpu(&mut self) {
+        let t = &self.snap.t;
+        let mut now: Vec<(String, i64)> = Vec::new();
+        for i in 0..t.procs.len() {
+            if t.procs[i].session != self.session {
+                continue;
+            }
+            let name = String::from_utf16_lossy(t.name(i)).to_ascii_lowercase();
+            match now.iter_mut().find(|(n, _)| *n == name) {
+                Some(e) => e.1 += t.procs[i].cpu,
+                None => now.push((name, t.procs[i].cpu)),
+            }
+        }
+        let window = self.cpu_at.elapsed().as_nanos() as i64 / 100; // 100 ns units
+        self.busy_names.clear();
+        if window > 0 {
+            for (name, cpu) in &now {
+                let before = self.cpu_prev.iter().find(|(n, _)| n == name).map_or(*cpu, |e| e.1);
+                if (cpu - before) * 20 >= window {
+                    self.busy_names.push(name.clone());
+                }
+            }
+        }
+        self.cpu_prev = now;
+        self.cpu_at = Instant::now();
+    }
+
+    /// The mode's sweep (see prefs::Mode::sweep): kills, on a worker thread, the apps you
+    /// aren't using that this mode allows. In Passive and Normal a cheap pass over our own
+    /// snapshot first, so the worker only starts when some "Stay closed" app is running.
     fn check_bloat(&mut self) {
-        if !self.prefs.bloat || self.prefs.mode == prefs::Mode::Ai || self.busy || self.bloat_busy {
+        if self.busy || self.bloat_busy {
             return;
         }
-        let (idle_s, min_mb) = self.prefs.mode.bloat_rule();
-        if self.start.elapsed().as_secs() < idle_s {
+        let mode = self.prefs.mode;
+        let (bloat_idle, bloat_mb, apps_idle) = mode.sweep();
+        let bloat_idle = if self.prefs.bloat { bloat_idle } else { u64::MAX };
+        let ai_since_s = if mode == prefs::Mode::Ai { self.ai_started.map(|t| t.elapsed().as_secs()) } else { None };
+        let first = bloat_idle.min(apps_idle.unwrap_or(u64::MAX));
+        if ai_since_s.is_none() && self.start.elapsed().as_secs() < first {
             return; // just signed in: nothing has had the chance to be used yet
         }
-        let mut recent: Vec<String> =
-            self.fg_seen.iter().filter(|(_, t)| t.elapsed().as_secs() < idle_s).map(|(n, _)| n.clone()).collect();
+        let used: Vec<(String, u64)> = self.fg_seen.iter().map(|(n, at)| (n.clone(), at.elapsed().as_secs())).collect();
+        let observed_s = self.start.elapsed().as_secs();
+        let mut busy = self.busy_names.clone();
+        busy.extend(self.given_up.iter().cloned());
         let t = &self.snap.t;
         if self.game_running {
             // a game's launcher (Epic, Riot, Steam) and its helpers (steamwebhelper: the
             // overlay) may be what keeps it running: count them as in use
-            recent.extend(self.cfg.launchers.iter().map(|l| l.to_ascii_lowercase()));
+            busy.extend(self.cfg.launchers.iter().map(|l| l.to_ascii_lowercase()));
             for i in 0..t.procs.len() {
                 if self.c.parent(t, i).is_some_and(|p| Config::listed(&self.cfg.launchers, t.name(p))) {
-                    recent.push(String::from_utf16_lossy(t.name(i)).to_ascii_lowercase());
+                    busy.push(String::from_utf16_lossy(t.name(i)).to_ascii_lowercase());
                 }
             }
         }
-        // cheap pre-check, so the worker's full scan only runs when it can find something:
-        // old enough, started by Explorer or nothing (a top-level app), Stay closed, not in use
-        let now = now_filetime();
-        let mut seen: Vec<&[u16]> = Vec::new();
-        let any = (0..t.procs.len()).any(|i| {
-            let p = t.procs[i];
-            let name = t.name(i);
-            if p.session != self.session || (now - p.create) / 10_000_000 < idle_s as i64 || seen.contains(&name) {
-                return false;
+        if apps_idle.is_none() && ai_since_s.is_none() {
+            if bloat_idle == u64::MAX {
+                return;
             }
-            if self.c.parent(t, i).is_some_and(|pi| !eq_name(t.name(pi), "explorer.exe")) {
-                return false;
+            // cheap pre-check: old enough, started by Explorer or nothing, Stay closed, unused
+            let now = now_filetime();
+            let mut seen: Vec<&[u16]> = Vec::new();
+            let any = (0..t.procs.len()).any(|i| {
+                let p = t.procs[i];
+                let name = t.name(i);
+                if p.session != self.session || (now - p.create) / 10_000_000 < bloat_idle as i64 || seen.contains(&name) {
+                    return false;
+                }
+                if self.c.parent(t, i).is_some_and(|pi| !eq_name(t.name(pi), "explorer.exe")) {
+                    return false;
+                }
+                seen.push(name);
+                let n = String::from_utf16_lossy(name).to_ascii_lowercase();
+                let recent = used.iter().any(|(u, s)| *u == n && *s < bloat_idle);
+                !recent && !busy.contains(&n) && self.prefs.choice(&self.cfg, &n) == prefs::Choice::StayClosed
+            });
+            if !any {
+                return;
             }
-            seen.push(name);
-            let n = String::from_utf16_lossy(name).to_ascii_lowercase();
-            !recent.contains(&n) && self.prefs.choice(&self.cfg, &n) == prefs::Choice::StayClosed
-        });
-        if !any {
-            return;
         }
         self.bloat_busy = true;
         let (cfg, prefs, me, hwnd) = (self.cfg.clone(), self.prefs.clone(), self.me, self.hwnd);
         std::thread::spawn(move || {
-            let r = aimode::close_bloat(&cfg, &prefs, me, &recent, idle_s, min_mb);
+            let sounding = crate::audio::playing_pids(); // sorted
+            let s = aimode::Sweep {
+                used: &used,
+                busy: &busy,
+                sounding: &sounding,
+                bloat_idle_s: bloat_idle,
+                bloat_min_mb: bloat_mb,
+                apps_idle_s: apps_idle,
+                ai_since_s,
+                observed_s,
+            };
+            let r = aimode::close_idle(&cfg, &prefs, me, &s);
             let b = Box::into_raw(Box::new(r));
             if unsafe { PostMessageW(hwnd, ui::WM_BLOATDONE, 0, b as isize) } == 0 {
                 // SAFETY: not posted, so the box is still ours.
@@ -727,12 +791,21 @@ impl Agent {
             }
         });
     }
-
     fn finish_bloat(&mut self, r: Result<aimode::Outcome, String>) {
         self.bloat_busy = false;
         match r {
             Ok(o) => {
                 if !o.closed.is_empty() {
+                    let now = Instant::now();
+                    self.kills.retain(|(_, at)| at.elapsed().as_secs() < 600);
+                    for c in &o.closed {
+                        let name = c.name.to_ascii_lowercase();
+                        self.kills.push((name.clone(), now));
+                        if self.kills.iter().filter(|(n, _)| *n == name).count() >= 3 && !self.given_up.contains(&name) {
+                            self.log.line(&format!("{} keeps coming back (killed 3 times in 10 min): leaving it alone", c.name));
+                            self.given_up.push(name);
+                        }
+                    }
                     let names: Vec<String> = o.closed.iter().map(|c| format!("{} ({} MB)", c.name, c.mb)).collect();
                     self.log.line(&format!("idle bloat closed: {}", names.join(", ")));
                     let friendly: Vec<String> = o.closed.iter().map(|c| ui::friendly(&c.name)).collect();
@@ -776,14 +849,15 @@ impl Agent {
         }
     }
 
-    /// Switches mode. AI Workload pauses apps on a worker thread (the window keeps answering
+    /// Switches mode. AI Workload closes apps on a worker thread (the window keeps answering
     /// and the ✻ pulses); its result comes back as `ui::WM_AIDONE`. Leaving AI Workload
-    /// resumes what it paused and relaunches what it closed.
+    /// relaunches what it closed and you want back.
     fn set_mode(&mut self, m: prefs::Mode) {
         if self.busy || m == self.prefs.mode {
             return;
         }
         let was = self.prefs.mode;
+        self.ai_started = None;
         if was == prefs::Mode::Ai {
             self.leave_ai();
         } else {
@@ -792,12 +866,13 @@ impl Agent {
         if m == prefs::Mode::Ai {
             self.before_ai = was;
             self.prefs.mode = m;
+            self.ai_started = Some(Instant::now());
             self.busy = true;
-            self.summary = "Pausing every app except Windows and your AI\u{2026}".into();
-            self.log.line("AI Workload: pausing every app except Windows, the AI apps and your Never close apps");
+            self.summary = "Closing every app except Windows and your AI\u{2026}".into();
+            self.log.line("AI Workload: closing every app except Windows, the AI apps and your Never close apps");
             let (cfg, prefs, me, hwnd) = (self.cfg.clone(), self.prefs.clone(), self.me, self.hwnd);
             std::thread::spawn(move || {
-                let r = aimode::pause_all(&cfg, &prefs, me, false, None);
+                let r = aimode::close_all(&cfg, &prefs, me, false, None);
                 let b = Box::into_raw(Box::new(r));
                 if unsafe { PostMessageW(hwnd, ui::WM_AIDONE, 0, b as isize) } == 0 {
                     // SAFETY: the message was not posted, so we still own the box.
@@ -806,32 +881,28 @@ impl Agent {
             });
         } else {
             self.prefs.mode = m;
-            // slowed at the old level (below normal vs idle): put back, then slow again
+            // slowed at the old level (trimmed or not): put back, then slow again
             if !self.throttled.is_empty() {
                 self.release_all();
             }
             self.apply();
+            self.check_bloat(); // a stricter mode acts now, not at the next minute
         }
         self.save_prefs();
         self.refresh_ui();
     }
 
-    /// Resumes what AI Workload paused and relaunches what it closed (by each app's choice).
+    /// Relaunches what AI Workload closed and you want back (by each app's choice).
     fn leave_ai(&mut self) {
-        let (resumed, failed) = aimode::resume_all();
-        let (started, _stayed, rfailed) = aimode::relaunch(&self.cfg, &self.prefs);
-        self.log.line(&format!("left AI Workload: resumed {}; relaunched {}", resumed.join(", "), started.join(", ")));
-        for f in failed.iter().chain(&rfailed) {
-            self.log.line(&format!("bring back failed: {f}"));
+        let (started, stayed, failed) = aimode::relaunch(&self.cfg, &self.prefs);
+        self.log.line(&format!("left AI Workload: relaunched {}; stayed closed {}", started.join(", "), stayed.join(", ")));
+        for f in &failed {
+            self.log.line(&format!("relaunch failed: {f}"));
         }
-        let n = resumed.len() + started.len();
-        self.summary = match n {
-            0 => "Nothing was paused.".into(),
-            1 => "Brought back 1 app.".into(),
-            n => format!("Brought back {n} apps."),
-        };
-        if !failed.is_empty() || !rfailed.is_empty() {
-            self.summary.push_str(&format!(" {} didn't come back; see the log.", failed.len() + rfailed.len()));
+        let names: Vec<String> = started.iter().map(|n| ui::friendly(n)).collect();
+        self.summary = if names.is_empty() { "Nothing to relaunch.".into() } else { format!("Relaunched {}.", join_names(&names)) };
+        if !failed.is_empty() {
+            self.summary.push_str(&format!(" {} didn't start; see the log.", failed.len()));
         }
         self.left_open.clear();
     }
@@ -842,15 +913,9 @@ impl Agent {
             Ok(o) => {
                 let sep = ui::decimal_sep();
                 let gb = |b: i64| format!("{:.1}", b.max(0) as f64 / (1u64 << 30) as f64).replace('.', &sep.to_string());
-                self.summary = format!(
-                    "Paused {} apps, closed {}. Freed {} GB RAM, {} GB VRAM.",
-                    o.paused.len(),
-                    o.closed.len(),
-                    gb(o.freed_ram),
-                    gb(o.freed_vram)
-                );
+                self.summary = format!("Closed {} apps. Freed {} GB RAM, {} GB VRAM.", o.closed.len(), gb(o.freed_ram), gb(o.freed_vram));
+
                 let closed: Vec<String> = o.closed.iter().map(|c| c.name.clone()).collect();
-                self.log.line(&format!("AI Workload paused {} apps: {}", o.paused.len(), o.paused.join(", ")));
                 self.log.line(&format!("AI Workload closed {} apps: {}", closed.len(), closed.join(", ")));
                 if !o.left_open.is_empty() {
                     self.log.line(&format!("AI Workload left running: {}", o.left_open.join(", ")));
@@ -861,7 +926,7 @@ impl Agent {
                 self.left_open = o.left_open;
             }
             Err(e) => {
-                // nothing (or only part) happened: back to where we were, nothing left paused
+                // nothing (or only part) happened: back to where we were
                 self.log.line(&format!("AI Workload stopped: {e}"));
                 self.prefs.mode = self.before_ai;
                 self.leave_ai();
@@ -873,20 +938,15 @@ impl Agent {
         self.refresh_ui();
     }
 
-    /// The bottom button and Ctrl+Alt+F12: in AI Workload, resume everything (back to the
-    /// mode before); otherwise relaunch what is closed and wanted back.
+    /// The bottom button and Ctrl+Alt+F12: in AI Workload, leave it (back to the mode before,
+    /// relaunching what it closed); otherwise relaunch what is closed and wanted back.
     fn relaunch(&mut self) {
         if self.busy {
-            return; // AI Workload is still pausing: what starts now would escape it
+            return; // AI Workload is still closing: what starts now would escape it
         }
         if self.prefs.mode == prefs::Mode::Ai {
             self.set_mode(self.before_ai);
             return;
-        }
-        // anything a failed resume left paused gets another try too
-        let (resumed, rfailed) = aimode::resume_all();
-        if !resumed.is_empty() || !rfailed.is_empty() {
-            self.log.line(&format!("relaunch: resumed {}; failed: {}", resumed.join(", "), rfailed.join(", ")));
         }
         let (started, stayed, failed) = aimode::relaunch(&self.cfg, &self.prefs);
         let names: Vec<String> = started.iter().map(|n| ui::friendly(n)).collect();
@@ -1008,15 +1068,8 @@ impl Agent {
     fn view(&mut self) -> ui::View {
         let t = &self.snap.t;
         let closed = aimode::recall();
-        let paused = aimode::paused();
-        let mut relaunchable = closed.iter().filter(|c| aimode::relaunchable(&self.cfg, &self.prefs, t, c)).count();
-        if self.prefs.mode == prefs::Mode::Ai {
-            relaunchable += paused.len();
-        }
+        let relaunchable = closed.iter().filter(|c| aimode::relaunchable(&self.cfg, &self.prefs, t, c)).count();
         let mut rows: Vec<ui::Row> = Vec::new();
-        for p in &paused {
-            rows.push(ui::Row { name: ui::friendly(&p.name), state: "Paused".into(), killed: false, mb: p.mb });
-        }
         for c in &closed {
             if !aimode::running(t, &c.name, &c.exe) {
                 rows.push(ui::Row { name: ui::friendly(&c.name), state: "Closed".into(), killed: true, mb: c.mb });
@@ -1032,9 +1085,6 @@ impl Agent {
         for i in 0..t.procs.len() {
             if pids.binary_search(&t.procs[i].pid).is_ok() {
                 let name = String::from_utf16_lossy(t.name(i));
-                if paused.iter().any(|p| p.name.eq_ignore_ascii_case(&name)) {
-                    continue; // paused says more than slowed
-                }
                 match slowed.iter_mut().find(|s| s.0.eq_ignore_ascii_case(&name)) {
                     Some(s) => s.1 += t.procs[i].private,
                     None => slowed.push((name, t.procs[i].private)),
@@ -1083,7 +1133,7 @@ impl Agent {
                 prefs::Mode::Passive => "Only the iGPU move runs; nothing is slowed.".into(),
                 prefs::Mode::Normal => format!("{slowed_apps} background apps slowed; the one in front runs free."),
                 prefs::Mode::Aggressive => format!("{slowed_apps} apps slowed and trimmed; the front app runs free."),
-                prefs::Mode::Ai => "Everything but Windows and your AI is paused.".into(),
+                prefs::Mode::Ai => "Everything but Windows and your AI is closed.".into(),
             }
         };
         ui::View {
@@ -1112,8 +1162,8 @@ impl Agent {
             names.dedup();
             names.len()
         };
-        let busy = if self.busy { " \u{00B7} pausing apps\u{2026}" } else { "" };
-        format!("Opti-Offloader \u{00B7} {} \u{00B7} {n} apps slowed{busy}", self.prefs.mode.label())
+        let busy = if self.busy { " \u{00B7} closing apps\u{2026}" } else { "" };
+        format!("Opti-Loader \u{00B7} {} \u{00B7} {n} apps slowed{busy}", self.prefs.mode.label())
     }
 
     /// Tray icon and tooltip always; the flyout only while it is open.
@@ -1247,11 +1297,8 @@ unsafe extern "system" fn wnd_proc(h: isize, msg: u32, w: usize, l: isize) -> is
                     let state = AGENT.with(|a| {
                         a.try_borrow().ok().and_then(|g| {
                             g.as_ref().map(|a| {
-                                let mut relaunchable =
+                                let relaunchable =
                                     aimode::recall().iter().filter(|c| aimode::relaunchable(&a.cfg, &a.prefs, &a.snap.t, c)).count();
-                                if a.prefs.mode == prefs::Mode::Ai {
-                                    relaunchable += aimode::paused().len();
-                                }
                                 (a.prefs.mode, if a.busy { 0 } else { relaunchable })
                             })
                         })
@@ -1360,14 +1407,7 @@ unsafe extern "system" fn wnd_proc(h: isize, msg: u32, w: usize, l: isize) -> is
             unsafe { DestroyWindow(h) };
             0
         }
-        WM_QUERYENDSESSION => {
-            // a paused app can't answer Windows' "may I end?": wake everything first
-            let (resumed, _) = aimode::resume_all();
-            if !resumed.is_empty() {
-                with_agent(|a| a.log.line(&format!("sign-out: resumed {}", resumed.join(", "))));
-            }
-            1
-        }
+        WM_QUERYENDSESSION => 1,
         WM_ENDSESSION => {
             if w != 0 {
                 with_agent(Agent::release_all);
@@ -1422,7 +1462,7 @@ fn stop_running() -> Stop {
 
 /// The agent's message loop. `for_secs`: exit (releasing everything) after that long.
 fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
-    let name = wide("Local\\OptiOffloaderAgent");
+    let name = wide("Local\\OptiLoaderAgent");
     let mutex = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
     if mutex == 0 || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         return Ok("already running".into());
@@ -1432,14 +1472,9 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
     let mut log = Log::open();
     let journal = data_dir().join("agent-journal.txt");
     restore_stale(&journal, &mut log);
-    // an earlier run that crashed or was killed in AI Workload: wake what it paused
-    let (resumed, failed) = aimode::resume_all();
-    if !resumed.is_empty() || !failed.is_empty() {
-        log.line(&format!("resumed {} left paused by an earlier run; failed: {}", resumed.join(", "), failed.join(", ")));
-    }
     let mut prefs = Prefs::load();
     if prefs.mode == prefs::Mode::Ai {
-        prefs.mode = prefs::Mode::Normal; // never pause everything at sign-in
+        prefs.mode = prefs::Mode::Normal; // never close everything at sign-in
     }
     aimode::forget_all(); // a new session: what an earlier one closed isn't "closed" now
     let mut args = Vec::new();
@@ -1479,7 +1514,7 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
     ui::init(hwnd);
     let tb = wide("TaskbarCreated");
     TASKBAR_CREATED.with(|c| c.set(unsafe { RegisterWindowMessageW(tb.as_ptr()) }));
-    ui::tray_add(hwnd, prefs.mode, "Opti-Offloader");
+    ui::tray_add(hwnd, prefs.mode, "Opti-Loader");
     let fg = act::window_pid(unsafe { act::GetForegroundWindow() });
     AGENT.with(|a| {
         *a.borrow_mut() = Some(Agent {
@@ -1516,6 +1551,12 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
             fg_seen: Vec::new(),
             bloat_busy: false,
             ticks: 0,
+            ai_started: None,
+            cpu_prev: Vec::new(),
+            cpu_at: Instant::now(),
+            busy_names: Vec::new(),
+            kills: Vec::new(),
+            given_up: Vec::new(),
         })
     });
     // first thing: background GPU work to the iGPU, then efficiency mode
@@ -1546,11 +1587,6 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
     ui::tray_remove(hwnd);
     with_agent(|a| {
         a.register_hotkeys(false);
-        // exiting in AI Workload must not leave apps frozen with nobody to wake them
-        let (resumed, failed) = aimode::resume_all();
-        if !resumed.is_empty() || !failed.is_empty() {
-            a.log.line(&format!("exit: resumed {}; failed: {}", resumed.join(", "), failed.join(", ")));
-        }
         a.release_all();
         a.log.line("stopped");
     });
@@ -1575,6 +1611,35 @@ fn run_outside(args: &str) -> Option<Result<String, String>> {
     })
 }
 
+/// The app was called Opti-Offloader before: stops that agent (it releases everything as it
+/// exits), removes its start-at-sign-in entry and its install folder. Best effort.
+fn retire_old_name(log: &mut Log) -> Result<(), String> {
+    let class = wide("OptiOffloaderAgent");
+    let find = || unsafe { FindWindowW(class.as_ptr(), null()) };
+    let h = find();
+    if h != 0 {
+        unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
+        // its window goes as it exits (after releasing everything it slowed)
+        let gone = (0..150).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            find() == 0
+        });
+        if !gone {
+            return Err("the old Opti-Offloader agent didn't exit within 15 s; nothing was changed".into());
+        }
+        std::thread::sleep(Duration::from_millis(500)); // let its process finish exiting
+        log.line("stopped the old Opti-Offloader agent");
+    }
+    let _ = offload::run_at_signin("OptiOffloader", ""); // gone already is fine
+    if let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        let old = base.join("Programs").join("Opti-Offloader");
+        if old.exists() && std::fs::remove_dir_all(&old).is_ok() {
+            log.line(&format!("removed {}", old.display()));
+        }
+    }
+    Ok(())
+}
+
 fn install() -> Result<String, String> {
     if let Some(r) = run_outside("--install") {
         return r;
@@ -1584,10 +1649,11 @@ fn install() -> Result<String, String> {
     let src_dir = src.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let dest = install_dir();
     std::fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    retire_old_name(&mut log)?;
     if stop_running() == Stop::StillRunning {
         return Err("the running agent didn't exit within 15 s; nothing was changed".into());
     }
-    let agent = dest.join("opti-offloader.exe");
+    let agent = dest.join("opti-loader.exe");
     let same = |a: &std::path::Path, b: &std::path::Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(x), Ok(y)) => x == y,
         _ => false,
@@ -1649,32 +1715,28 @@ fn uninstall() -> Result<String, String> {
     ))
 }
 
-const USAGE: &str = "opti-offloader            run the agent (normally started at sign-in)
-opti-offloader --install  copy to %LOCALAPPDATA%\\Programs\\Opti-Offloader, start at sign-in, start now
-opti-offloader --uninstall  stop it and remove it from sign-in
-opti-offloader --stop     stop the running agent (releases everything)
-opti-offloader --for <s>  run for <s> seconds, then release everything and exit (testing)
-opti-offloader --open     open the running agent's flyout
-opti-offloader --ai-dry-run  list what AI Workload would pause or close (ai-dry-run.txt)
-opti-offloader --ai-test <exe>  AI Workload limited to one app, e.g. notepad.exe (testing)
-opti-offloader --resume     resume what AI Workload paused and relaunch what it closed
-opti-offloader --mcp        MCP server over stdio (Claude's app review uses it)
-opti-offloader --review-dry-run  run Claude's app review without applying it (review-dry-run.txt)
+const USAGE: &str = "opti-loader            run the agent (normally started at sign-in)
+opti-loader --install  copy to %LOCALAPPDATA%\\Programs\\Opti-Loader, start at sign-in, start now
+opti-loader --uninstall  stop it and remove it from sign-in
+opti-loader --stop     stop the running agent (releases everything)
+opti-loader --for <s>  run for <s> seconds, then release everything and exit (testing)
+opti-loader --open     open the running agent's flyout
+opti-loader --ai-dry-run  list what AI Workload would close (ai-dry-run.txt)
+opti-loader --ai-test <exe>  AI Workload limited to one app, e.g. notepad.exe (testing)
+opti-loader --relaunch   relaunch what AI Workload closed
+opti-loader --mcp        MCP server over stdio (Claude's app review uses it)
+opti-loader --review-dry-run  run Claude's app review without applying it (review-dry-run.txt)
 add --quiet to skip the message box";
 
 /// AI Workload outside the agent, for testing: `dry` lists, `only` limits it to one app.
-/// `--resume` brings back what it paused.
 fn ai_cli(dry: bool, only: Option<&str>) -> Result<String, String> {
     let mut args = Vec::new();
     let (cfg, _) = crate::load_config(&mut args)?;
     let prefs = Prefs::load();
     let me = unsafe { sys::GetCurrentProcessId() };
-    let o = aimode::pause_all(&cfg, &prefs, me, dry, only)?;
+    let o = aimode::close_all(&cfg, &prefs, me, dry, only)?;
     let verb = if dry { "would" } else { "did" };
-    let mut s = format!("AI Workload {verb} pause {} apps and close {}\n", o.paused.len(), o.closed.len());
-    for n in &o.paused {
-        s.push_str(&format!("  pause  {n}\n"));
-    }
+    let mut s = format!("AI Workload {verb} close {} apps\n", o.closed.len());
     for c in &o.closed {
         let back = if prefs.relaunches(&cfg, &c.name, c.had_window) { "relaunch" } else { "stays closed" };
         s.push_str(&format!("  close  {:<32} {:>6} MB  window:{}  -> {back}\n", c.name, c.mb, c.had_window as u8));
@@ -1694,7 +1756,7 @@ fn ai_cli(dry: bool, only: Option<&str>) -> Result<String, String> {
     Ok(s)
 }
 
-/// Entry point of opti-offloader.exe. Returns the process exit code.
+/// Entry point of opti-loader.exe. Returns the process exit code.
 pub fn main(mut args: Vec<String>) -> i32 {
     if args.first().map(String::as_str) == Some("--mcp") {
         return crate::mcp::serve(); // Claude Code talks to us over stdin/stdout
@@ -1718,7 +1780,7 @@ pub fn main(mut args: Vec<String>) -> i32 {
                 }
                 Ok("opened".into())
             } else {
-                Err("Opti-Offloader isn't running.".into())
+                Err("Opti-Loader isn't running.".into())
             },
             false,
         ),
@@ -1730,18 +1792,11 @@ pub fn main(mut args: Vec<String>) -> i32 {
             },
             true,
         ),
-        Some("--relaunch") | Some("--resume") => {
+        Some("--relaunch") => {
             let mut a = Vec::new();
             let r = crate::load_config(&mut a).map(|(cfg, _)| {
-                let (resumed, rf) = aimode::resume_all();
                 let (s, k, f) = aimode::relaunch(&cfg, &Prefs::load());
-                format!(
-                    "resumed: {}\nrelaunched: {}\nstayed closed: {}\nfailed: {}",
-                    resumed.join(", "),
-                    s.join(", "),
-                    k.join(", "),
-                    rf.iter().chain(&f).cloned().collect::<Vec<_>>().join(", ")
-                )
+                format!("relaunched: {}\nstayed closed: {}\nfailed: {}", s.join(", "), k.join(", "), f.join(", "))
             });
             (r, true)
         }

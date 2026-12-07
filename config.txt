@@ -183,7 +183,7 @@ QtWebEngineProcess.exe
 NZXT CAM.exe
 CurseForge.exe
 
-# The agent (opti-offloader) never moves these to the iGPU, even when they run windowless
+# The agent (opti-loader) never moves these to the iGPU, even when they run windowless
 # in the background: capture, AI and creative apps that need the discrete GPU when you use them.
 [keep-gpu]
 SnippingTool.exe
@@ -219,24 +219,28 @@ Playnite.DesktopApp.exe
 heroic.exe
 XboxPcApp.exe
 
-# AI Mode (opti-offloader) closes every app except Windows, [protect], the AI apps and these.
+# Never closed by any mode (opti-loader): AI Workload closes every app except Windows,
+# [protect], the AI apps and these. Zen and Claude stay because closing them mid-task (a
+# page, an MCP server talking to the local model) costs more than the memory they free.
 # Change per app in the Apps page; your choices live in %LOCALAPPDATA%\Kill-Optimizer\settings.txt.
 [essential]
+zen.exe
+Claude.exe
 NZXT CAM.exe
 cam_helper.exe
 FanControl.exe
 MSIAfterburner.exe
 RTSS.exe
 
-# "Relaunch apps" brings these back after AI Mode, plus any app that had a window open...
+# "Relaunch apps" brings these back after AI Workload, plus any app that had a window open...
 [relaunch]
 Discord.exe
-Claude.exe
-zen.exe
 Code.exe
 Spotify.exe
 steam.exe
 OneDrive.exe
+wallpaper64.exe
+SignalRgb.exe
 
 # ...but never these, window or not.
 [no-relaunch]
@@ -249,24 +253,3 @@ EpicGamesLauncher.exe
 copilotapp.exe
 msedge.exe
 deadlock-mod-manager.exe
-
-# AI Workload pauses apps; these it closes instead. A paused app with a global keyboard or
-# mouse hook makes every key press wait for its hook to time out. (Apps holding over 200 MiB
-# of discrete-GPU memory are closed too, whatever is listed.)
-[no-pause]
-Discord.exe
-ShareX.exe
-Flow.Launcher.exe
-Wox.exe
-Listary.exe
-Ditto.exe
-# cloud-file providers: while one is paused, opening an online-only file in its folder (this
-# project lives in OneDrive) hangs up to a minute; closed, it fails at once and comes back
-OneDrive.exe
-Dropbox.exe
-GoogleDriveFS.exe
-# Windows Widgets: paused, the Widgets panel would hang when opened; closed, Windows
-# starts them again on demand
-WidgetBoard.exe
-WidgetService.exe
-MicrosoftStartFeedProvider.exe

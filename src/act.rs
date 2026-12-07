@@ -273,13 +273,13 @@ impl Journal {
     }
 }
 
-/// Efficiency mode for one process: EcoQoS, below-normal priority (idle priority and a
-/// trimmed working set when `idle`), low memory priority (Windows trims its pages first).
+/// Efficiency mode for one process: EcoQoS, below-normal priority, low memory priority
+/// (Windows trims its pages first), and its working set trimmed now when `trim`.
 /// Returns the previous (priority class, memory priority) so it can be put back exactly.
-pub(crate) fn throttle_pid(pid: u32, create: i64, idle: bool) -> Result<(u32, u32), OpenErr> {
+pub(crate) fn throttle_pid(pid: u32, create: i64, trim: bool) -> Result<(u32, u32), OpenErr> {
     // the working-set trim needs PROCESS_SET_QUOTA: ask for it only then, so the plain
     // throttle never fails on a process that grants less
-    let quota = if idle { PROCESS_SET_QUOTA } else { 0 };
+    let quota = if trim { PROCESS_SET_QUOTA } else { 0 };
     let h = open(pid, create, PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION | quota)?;
     let prio = unsafe { GetPriorityClass(h.0) };
     let mut memp = MEMORY_PRIORITY_NORMAL;
@@ -287,7 +287,9 @@ pub(crate) fn throttle_pid(pid: u32, create: i64, idle: bool) -> Result<(u32, u3
     let eco = PowerThrottling { version: 1, control: 1, state: 1 };
     let low = MEMORY_PRIORITY_LOW;
     // never raise a process the user or the app already set to idle
-    let lower = if idle || prio == IDLE_PRIORITY_CLASS { IDLE_PRIORITY_CLASS } else { BELOW_NORMAL_PRIORITY_CLASS };
+    // never idle priority from us: an idle-priority app that hooks the mouse or keyboard
+    // starves under a game's load and lags every input event (researched)
+    let lower = if prio == IDLE_PRIORITY_CLASS { IDLE_PRIORITY_CLASS } else { BELOW_NORMAL_PRIORITY_CLASS };
     let ok = unsafe {
         SetProcessInformation(h.0, PROCESS_POWER_THROTTLING, (&eco as *const PowerThrottling).cast(), 12) != 0
             && SetPriorityClass(h.0, lower) != 0
@@ -296,29 +298,10 @@ pub(crate) fn throttle_pid(pid: u32, create: i64, idle: bool) -> Result<(u32, u3
     if !ok {
         return Err(OpenErr::Other(unsafe { GetLastError() }));
     }
-    if idle {
+    if trim {
         unsafe { K32EmptyWorkingSet(h.0) }; // best effort: pages go to standby, not lost
     }
     Ok((prio, memp))
-}
-
-/// Suspends every thread of one process, then trims its working set (best effort).
-/// Opened by (pid, create time): a reused pid is never touched. Undo with `resume_pid`.
-pub(crate) fn pause_pid(pid: u32, create: i64) -> Result<(), OpenErr> {
-    let h = open(pid, create, PROCESS_SUSPEND_RESUME | PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION)?;
-    let st = unsafe { NtSuspendProcess(h.0) };
-    if st < 0 {
-        return Err(OpenErr::Other(st as u32)); // the NTSTATUS
-    }
-    unsafe { K32EmptyWorkingSet(h.0) };
-    Ok(())
-}
-
-/// Undoes `pause_pid`.
-pub(crate) fn resume_pid(pid: u32, create: i64) -> Result<(), OpenErr> {
-    let h = open(pid, create, PROCESS_SUSPEND_RESUME)?;
-    let st = unsafe { NtResumeProcess(h.0) };
-    if st < 0 { Err(OpenErr::Other(st as u32)) } else { Ok(()) }
 }
 
 /// Undoes `throttle_pid`: EcoQoS back to Windows' own choice, the saved priorities back.

@@ -1,11 +1,12 @@
-//! Kill-Optimizer / Opti-Offloader: culls background apps while you game or run local AI,
+//! Kill-Optimizer / Opti-Loader: culls background apps while you game or run local AI,
 //! moves background GPU work to the iGPU, and keeps only the foreground app at full power.
 //! Two front ends share this library: the `kill-optimizer` CLI and the windowless
-//! `opti-offloader` agent that runs at sign-in.
+//! `opti-loader` agent that runs at sign-in.
 
 pub mod act;
 pub mod agent;
 pub mod aimode;
+pub mod audio;
 pub mod gpu;
 pub mod json;
 pub mod mcp;
