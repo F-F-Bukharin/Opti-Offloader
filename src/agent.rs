@@ -556,7 +556,19 @@ impl Agent {
             self.log.line("iGPU pass skipped: no second GPU");
             return;
         };
-        let moves = act::igpu_moves(&self.cfg, &self.snap.t, &self.c, &v, luid);
+        let mut moves = act::igpu_moves(&self.cfg, &self.snap.t, &self.c, &v, luid);
+        // an app with an audio stream open waits: restarting it reopens the stream, and a
+        // Bluetooth headset switches profiles (stereo / hands-free) and drops for a moment
+        let audio: Vec<u32> = crate::audio::session_peaks().into_iter().map(|s| s.0).collect();
+        if !audio.is_empty() {
+            let t = &self.snap.t;
+            let names: Vec<&[u16]> = (0..t.procs.len()).filter(|&i| audio.contains(&t.procs[i].pid)).map(|i| t.name(i)).collect();
+            for m in moves.iter_mut().filter(|m| m.skip.is_none()) {
+                if names.iter().any(|n| *n == t.name(m.root)) {
+                    m.skip = Some("audio stream open (a restart would drop a Bluetooth headset)");
+                }
+            }
+        }
         if self.game_running && moves.iter().any(|m| m.skip.is_none()) {
             self.log.line("iGPU restarts postponed: a game is running");
         } else if moves.iter().any(|m| m.skip.is_none()) {
@@ -1863,6 +1875,22 @@ pub fn main(mut args: Vec<String>) -> i32 {
                 format!("relaunched: {}\nstayed closed: {}\nfailed: {}", s.join(", "), k.join(", "), f.join(", "))
             });
             (r, true)
+        }
+        Some("--audio") => {
+            // audio levels per app, 20 readings over 4 s (audio.txt), to set the audible threshold
+            let mut snap = Snapshot::new();
+            let _ = snap.refresh();
+            let mut s = String::from("reading  pid  app  peak\n");
+            for k in 0..20 {
+                for (pid, peak) in crate::audio::session_peaks() {
+                    let name = (0..snap.t.procs.len()).find(|&i| snap.t.procs[i].pid == pid).map(|i| String::from_utf16_lossy(snap.t.name(i))).unwrap_or_default();
+                    s.push_str(&format!("{k:>2}  {pid}  {name}  {peak:.5}\n"));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            let file = data_dir().join("audio.txt");
+            let _ = std::fs::create_dir_all(data_dir());
+            (std::fs::write(&file, &s).map(|_| s).map_err(|e| e.to_string()), true)
         }
         Some("--review-dry-run") => {
             // Claude's review without applying it, for testing (written to review-dry-run.txt)

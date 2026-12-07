@@ -24,8 +24,9 @@ const IID_IMM_DEVICE_ENUMERATOR: Guid = Guid(0xa956_64d2, 0x9614, 0x4f35, [0xa7,
 const IID_IAUDIO_SESSION_MANAGER2: Guid = Guid(0x77aa_99a0, 0x1bd6, 0x484f, [0x8b, 0xc7, 0x2c, 0x65, 0x4c, 0x9a, 0x9b, 0x6f]);
 const IID_IAUDIO_SESSION_CONTROL2: Guid = Guid(0xbfb7_ff88, 0x7239, 0x4fc9, [0x8f, 0xa2, 0x07, 0xc9, 0x50, 0xbe, 0x9c, 0x6d]);
 const IID_IAUDIO_METER_INFORMATION: Guid = Guid(0xc022_16f6, 0x8c67, 0x4b5b, [0x9d, 0x00, 0xd0, 0x08, 0xe7, 0x3e, 0x00, 0x64]);
-/// Peak level (0..1) above which a session is audible: -66 dB, above dithering noise.
-const AUDIBLE: f32 = 0.0005;
+/// Peak level (0..1) above which a session is audible: -40 dB. Measured: music in Zen peaks
+/// 0.38-0.43; near-silent noise from an idle stream stays far below.
+const AUDIBLE: f32 = 0.01;
 
 const COINIT_MULTITHREADED: u32 = 0x0;
 const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
@@ -103,6 +104,14 @@ impl Drop for Com {
 /// Pid 0 (system sounds) is left out. Empty when Core Audio can't be reached; a device or
 /// session that fails to answer is skipped. Allocates only the result.
 pub fn playing_pids() -> Vec<u32> {
+    let mut pids: Vec<u32> = session_peaks().into_iter().filter(|s| s.1 > AUDIBLE).map(|s| s.0).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+/// (pid, peak level 0..1) of every active session on every active render endpoint, unsorted.
+pub fn session_peaks() -> Vec<(u32, f32)> {
     // Keep the MTA alive for the life of the process (never decremented). Without it, each
     // call's CoUninitialize tears the apartment down and reloads the audio DLLs next time:
     // measured 7.6 ms/call and ~2 KB of private memory lost per call (1200 calls), against
@@ -126,13 +135,11 @@ pub fn playing_pids() -> Vec<u32> {
             CoUninitialize();
         }
     }
-    pids.sort_unstable();
-    pids.dedup();
     pids
 }
 
 /// Walks every active render endpoint. None if the endpoint list itself can't be read.
-unsafe fn collect(out: &mut Vec<u32>) -> Option<()> {
+unsafe fn collect(out: &mut Vec<(u32, f32)>) -> Option<()> {
     // SAFETY: each call goes through the vtable slot of the interface it was obtained as.
     unsafe {
         let enumerator = Com::from_call(|pp| {
@@ -155,8 +162,8 @@ unsafe fn collect(out: &mut Vec<u32>) -> Option<()> {
     Some(())
 }
 
-/// Pushes the pid of every audible session on one endpoint.
-unsafe fn add_playing(device: &Com, out: &mut Vec<u32>) -> Option<()> {
+/// Pushes (pid, peak level) of every active session on one endpoint.
+unsafe fn add_playing(device: &Com, out: &mut Vec<(u32, f32)>) -> Option<()> {
     // SAFETY: each call goes through the vtable slot of the interface it was obtained as.
     unsafe {
         let activate: Activate = transmute(device.slot(SLOT_ACTIVATE));
@@ -187,8 +194,8 @@ unsafe fn add_playing(device: &Com, out: &mut Vec<u32>) -> Option<()> {
             let Some(meter) = Com::from_call(|pp| query(control.0, &IID_IAUDIO_METER_INFORMATION, pp)) else { continue };
             let get_peak: GetPeakValue = transmute(meter.slot(SLOT_GET_PEAK_VALUE));
             let mut peak = 0f32;
-            if get_peak(meter.0, &mut peak) >= 0 && peak > AUDIBLE {
-                out.push(pid);
+            if get_peak(meter.0, &mut peak) >= 0 {
+                out.push((pid, peak));
             }
         }
     }
