@@ -158,10 +158,14 @@ fn plan(cfg: &Config, prefs: &Prefs, me: u32, keep_games: bool, only: Option<&st
     let win = windows_nt_prefix();
     let mut in_windows = vec![false; n];
     let mut packaged = vec![false; n];
+    // Git Bash / MSYS2 / Cygwin tools (tail, awk, grep...): their parent shell is often gone
+    // (fork emulation), so the terminal rule below can't see them; they are command-line work
+    let mut unix_tool = vec![false; n];
     for i in 0..n {
         if image_path(t.procs[i].pid, &mut path) {
             in_windows[i] = starts_ci(&path, &win);
             packaged[i] = contains(&path, r"\windowsapps\");
+            unix_tool[i] = [r"\git\usr\bin\", r"\git\mingw64\bin\", r"\msys64\", r"\cygwin"].iter().any(|d| contains(&path, d));
         }
     }
     let wins = act::top_windows();
@@ -240,7 +244,7 @@ fn plan(cfg: &Config, prefs: &Prefs, me: u32, keep_games: bool, only: Option<&st
                 continue;
             }
         }
-        if kept_by_ancestor(i) || !under_only(i) {
+        if kept_by_ancestor(i) || !under_only(i) || unix_tool[i] {
             continue;
         }
         if c.parent(t, i).is_some_and(|pi| game_launcher[pi]) {
