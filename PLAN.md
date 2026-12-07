@@ -401,6 +401,24 @@ What each mode does (each includes the one before it):
   A pre-existing bug was fixed too: whole exes were read on the UI thread.
 - **Not yet measured:** RAM and VRAM before/after in Aggressive and in AI Workload (you're capturing them). Live kill tests wait until you say you're free.
 
+## Local model tuning, measured (2026-12-06, 23:00)
+
+Setup: Qwen4-35B-A3B Q3_K_XL in Bionic (LM Studio), 5080, Flash Attention on. Benchmarks through the Bionic connector, run one at a time with the GPU idle.
+
+| Setup | Short prompt | 11k prompt, first token | Generation at 11k depth | Spill |
+|---|---|---|---|---|
+| f16 KV, 64k | 80.6 / 80.2 tok/s | 10.3 s | 48.1 tok/s | 216 MB |
+| **Q8 KV, 64k** | 77.9 / 78.1 / 79.0 (other load: 73.5 / 72.6) | 8.9 s (9.8) | **71.1 (67.7)** | 219 (258) MB |
+| Q8 + MTP, guesses always | 63.7 / 65.2 | 10.4 s | 75.8 | n/a |
+| Q8 + MTP, guesses at 0.75 | 45.2 / 44.3 | n/a | n/a | 425 MB |
+| **Q8 KV, 131k context (kept)** | 70.4 / 71.8 | 10.1 s | 70.8 | 349 MB |
+
+- **Q8 KV cache:** −3–9% on short prompts, **+40–48% deep in a conversation**. Kept.
+- **MTP:** slower on this mixture-of-experts model (its heads take VRAM, and checking guesses wakes more experts). Off.
+- **131k context:** costs about 2%. Kept.
+- **Variation between loads:** about 5%, because auto-fit places the model differently each time. Check spill after a reload.
+- **Other settings:** Keep Model in Memory on, reasoning budget 12288, repeat penalty 1.0, temperature 0.6 suggested.
+- **Not changed:** Bionic's built-in skills (no off switch) cost about 6.6k tokens per chat, now 5% of the window.
 ## Next steps
 
 1. **Watcher cost:** at 5-6 ms per snapshot, polling every 4 s costs ~0.15% of one core, over the < 0.1% budget. Drive it by events instead: `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` for games (zero cost while idle), plus a slow 15-30 s poll for LM Studio's model server. Measure before and after.
