@@ -5,34 +5,48 @@
 use crate::rules::Config;
 use std::path::PathBuf;
 
+/// Each mode does what the one before it does, and more. The iGPU move runs in all of them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
-    /// Everything at full power: nothing slowed, nothing moved.
-    Off,
-    /// Background apps on the iGPU and in efficiency mode; the foreground app runs free.
-    Efficient,
-    /// Efficient, after closing every app except Windows, the AI apps and your essentials.
+    /// Closes heavy bloat you haven't used for a while (your "Stay closed" apps); slows nothing.
+    Passive,
+    /// Passive, plus every background app in efficiency mode; the app in front runs free.
+    Normal,
+    /// Normal at idle priority with background apps' memory trimmed; bloat goes sooner.
+    Aggressive,
+    /// Pauses every app except Windows, the AI apps and your "Never close" apps (closing the
+    /// ones that hold the discrete GPU's memory); leaving it resumes them.
     Ai,
 }
 
 impl Mode {
     pub fn label(self) -> &'static str {
         match self {
-            Mode::Off => "Off",
-            Mode::Efficient => "Efficient",
-            Mode::Ai => "AI mode",
+            Mode::Passive => "Passive",
+            Mode::Normal => "Normal",
+            Mode::Aggressive => "Aggressive",
+            Mode::Ai => "AI Workload",
         }
     }
     fn key(self) -> &'static str {
         match self {
-            Mode::Off => "off",
-            Mode::Efficient => "efficient",
+            Mode::Passive => "passive",
+            Mode::Normal => "normal",
+            Mode::Aggressive => "aggressive",
             Mode::Ai => "ai",
         }
     }
+    /// Background apps in efficiency mode.
+    pub fn slows(self) -> bool {
+        self != Mode::Passive
+    }
+    /// Idle bloat: closed after this many seconds unused and from this many MB.
+    pub fn bloat_rule(self) -> (u64, u64) {
+        if self == Mode::Aggressive { (120, 50) } else { (600, 150) }
+    }
 }
 
-/// What AI Mode does with one app.
+/// What the modes do with one app.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Choice {
     /// The default rule: relaunched if it had a window open (and isn't known bloat).
@@ -74,7 +88,9 @@ pub struct Prefs {
     pub mode: Mode,
     pub signin: bool,
     pub igpu: bool,
-    pub efficiency: bool,
+    /// Close idle "Stay closed" apps (every mode).
+    pub bloat: bool,
+    /// AI Workload pauses (or closes) games too.
     pub ai_closes_games: bool,
     pub hotkeys: bool,
     /// (lowercase exe name, choice); apps you or Claude changed.
@@ -87,10 +103,10 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Prefs {
-            mode: Mode::Efficient,
+            mode: Mode::Normal,
             signin: true,
             igpu: true,
-            efficiency: true,
+            bloat: true,
             ai_closes_games: true,
             hotkeys: true,
             apps: Vec::new(),
@@ -150,14 +166,15 @@ impl Prefs {
             match k.trim() {
                 "mode" => {
                     p.mode = match v.trim() {
-                        "off" => Mode::Off,
+                        "passive" | "off" => Mode::Passive,
+                        "aggressive" => Mode::Aggressive,
                         "ai" => Mode::Ai,
-                        _ => Mode::Efficient,
+                        _ => Mode::Normal, // "normal", and "efficient" from older versions
                     }
                 }
                 "signin" => p.signin = on(v),
                 "igpu" => p.igpu = on(v),
-                "efficiency" => p.efficiency = on(v),
+                "close_bloat" => p.bloat = on(v),
                 "ai_closes_games" => p.ai_closes_games = on(v),
                 "hotkeys" => p.hotkeys = on(v),
                 _ => {}
@@ -169,8 +186,8 @@ impl Prefs {
     pub fn save(&self) -> Result<(), String> {
         let b = |v: bool| if v { "on" } else { "off" };
         let mut s = format!(
-            "# Opti-Offloader settings (written by the app)\nmode={}\nsignin={}\nigpu={}\nefficiency={}\nai_closes_games={}\nhotkeys={}\n\n[apps]\n",
-            self.mode.key(), b(self.signin), b(self.igpu), b(self.efficiency), b(self.ai_closes_games), b(self.hotkeys)
+            "# Opti-Offloader settings (written by the app)\nmode={}\nsignin={}\nigpu={}\nclose_bloat={}\nai_closes_games={}\nhotkeys={}\n\n[apps]\n",
+            self.mode.key(), b(self.signin), b(self.igpu), b(self.bloat), b(self.ai_closes_games), b(self.hotkeys)
         );
         for (name, c) in &self.apps {
             if *c != Choice::Auto {

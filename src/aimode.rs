@@ -13,10 +13,12 @@ use crate::prefs::{Choice, Prefs};
 use crate::rules::{Classifier, Config, Mode, Session, contains, eq_name};
 use crate::sys::{Handle, Snapshot, Table, dos_path, image_path, wide};
 use std::ffi::c_void;
+use std::sync::Mutex;
 use std::time::Duration;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn GetSystemTimeAsFileTime(ft: *mut i64);
     fn QueryDosDeviceW(name: *const u16, target: *mut u16, max: u32) -> u32;
     fn TerminateProcess(h: Handle, code: u32) -> i32;
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
@@ -61,8 +63,11 @@ pub struct Closed {
 #[derive(Default)]
 pub struct Outcome {
     pub closed: Vec<Closed>,
-    /// Apps still showing a window after being asked to quit (probably asking to save).
+    /// Apps left running: still showing a window after being asked to quit (probably asking
+    /// to save), in a call, or owning the clipboard.
     pub left_open: Vec<String>,
+    /// Apps AI Workload paused (suspended), by app name.
+    pub paused: Vec<String>,
     pub failed: Vec<String>,
     /// Available RAM gained and discrete-GPU dedicated memory released, in bytes.
     pub freed_ram: i64,
@@ -124,13 +129,44 @@ fn named_app(cfg: &Config, prefs: &Prefs, name: &[u16]) -> bool {
         || prefs.user_choice(&String::from_utf16_lossy(name)).is_some()
 }
 
-/// Decides what AI Mode closes and, unless `dry`, closes it. `only`: restrict to one exe
-/// name and what it started (for testing on a harmless app).
-pub fn close_all(cfg: &Config, prefs: &Prefs, me: u32, dry: bool, only: Option<&str>) -> Result<Outcome, String> {
-    let (ram0, _) = act::mem();
-    let vram0 = vram_used();
+/// One app the plan selected: its processes and what "Relaunch apps" needs.
+struct App {
+    info: Closed,
+    root: (u32, i64),
+    /// (pid, create time, depth under the root), shallowest first (the root is first).
+    members: Vec<(u32, i64, u32)>,
+    /// Lowercase exe names of every member.
+    names: Vec<String>,
+    /// You started it, not another app: its parent is gone, part of Windows (Explorer, a
+    /// shell) or a service. Not when the parent is any app, kept ones included (Claude.exe
+    /// above this tool, Steam above a game): their helpers are theirs.
+    top_level: bool,
+    mb: u64,
+    /// Bytes of dedicated discrete-GPU memory held by all members (0 unless asked for).
+    vram: u64,
+    root_age_s: u64,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetClipboardOwner() -> isize;
+}
+
+/// Current time as a FILETIME (100 ns ticks since 1601).
+fn filetime_now() -> i64 {
+    let mut t = 0i64;
+    unsafe { GetSystemTimeAsFileTime(&mut t) };
+    t
+}
+
+/// Decides which apps AI Mode would act on: every user app except Windows, [protect], the AI
+/// apps, your "Never close" apps, this tool and its parents; games too unless `keep_games`.
+/// `only`: restrict to one exe name and what it started (for testing on a harmless app).
+/// The result owns its data (no borrows of the snapshot).
+fn plan(cfg: &Config, prefs: &Prefs, me: u32, keep_games: bool, only: Option<&str>, want_vram: bool) -> Result<Vec<App>, String> {
     let mut snap = Snapshot::new();
     snap.refresh()?;
+    let vram = if want_vram { crate::gpu::read().ok() } else { None };
     let t = &snap.t;
     let n = t.procs.len();
     let session = t.procs.iter().find(|p| p.pid == me).map_or(1, |p| p.session);
@@ -141,7 +177,6 @@ pub fn close_all(cfg: &Config, prefs: &Prefs, me: u32, dry: bool, only: Option<&
     // [protect], this tool and its parents
     let mut ai_cfg = cfg.clone();
     ai_cfg.ai_protect.clear();
-    let keep_games = !prefs.ai_closes_games;
     let root: Vec<bool> = if keep_games { det.root.clone() } else { vec![false; n] };
     let mut c = Classifier::default();
     c.run(&ai_cfg, t, Mode::Passive, Session { game: keep_games, ai: true }, &root, me);
@@ -255,41 +290,76 @@ pub fn close_all(cfg: &Config, prefs: &Prefs, me: u32, dry: bool, only: Option<&
             }
         }
     }
-    let mut out = Outcome::default();
-    let mut apps: Vec<(usize, Vec<usize>, bool)> = Vec::new(); // (root, members, had_window)
+    let now = filetime_now();
+    let mut apps: Vec<App> = Vec::new();
     for r in 0..n {
         if !cand[r] || root_of[r] != r {
             continue;
         }
-        let members: Vec<usize> = (0..n).filter(|&i| root_of[i] == r).collect();
-        let had_window = members.iter().any(|&i| windowed(i));
+        let mut members: Vec<(u32, i64, u32)> = (0..n)
+            .filter(|&i| root_of[i] == r)
+            .map(|i| {
+                let (mut k2, mut d) = (i, 0u32);
+                while k2 != r && d < 64 {
+                    match c.parent(t, k2) {
+                        Some(p) => {
+                            k2 = p;
+                            d += 1;
+                        }
+                        None => break,
+                    }
+                }
+                (t.procs[i].pid, t.procs[i].create, d)
+            })
+            .collect();
+        members.sort_unstable_by_key(|m| (m.2, m.0));
+        let mut names: Vec<String> = Vec::new();
+        let mut had_window = false;
+        let mut private = 0u64;
+        for i in (0..n).filter(|&i| root_of[i] == r) {
+            let nm = String::from_utf16_lossy(t.name(i)).to_ascii_lowercase();
+            if !names.contains(&nm) {
+                names.push(nm);
+            }
+            had_window |= windowed(i);
+            private += t.procs[i].private;
+        }
         let p = t.procs[r];
         let cmd = act::open(p.pid, p.create, 0).ok().and_then(|h| act::cmdline(h.0)).unwrap_or_default();
-        out.closed.push(Closed {
-            name: String::from_utf16_lossy(t.name(r)),
-            exe: dos_path(p.pid).unwrap_or_default(),
-            aumid: aumid_of(p.pid, p.create),
-            cmd,
-            had_window,
-            mb: members.iter().map(|&i| t.procs[i].private).sum::<u64>() >> 20,
+        let mb = private >> 20;
+        apps.push(App {
+            info: Closed {
+                name: String::from_utf16_lossy(t.name(r)),
+                exe: dos_path(p.pid).unwrap_or_default(),
+                aumid: aumid_of(p.pid, p.create),
+                cmd,
+                had_window,
+                mb,
+            },
+            root: (p.pid, p.create),
+            vram: vram.as_ref().map_or(0, |v| members.iter().map(|m| v.of(m.0)).sum()),
+            members,
+            names,
+            top_level: c.parent(t, r).is_none_or(|pi| in_windows[pi] || t.procs[pi].session != session),
+            mb,
+            root_age_s: (now - p.create).max(0) as u64 / 10_000_000,
         });
-        apps.push((r, members, had_window));
     }
-    if dry || apps.is_empty() {
-        return Ok(out);
-    }
-    // recorded before anything closes: if we're stopped midway, Relaunch still knows
-    remember(&out.closed);
+    Ok(apps)
+}
 
+/// Gracefully closes apps: asks every process of every app to quit (Restart Manager, as a
+/// sign-out would), leaves alone any that still show a window (probably asking to save:
+/// reported in `out.left_open`), terminates the rest deepest first. Returns, per app, whether
+/// it was left open. Failures go to `out.failed`.
+fn close(apps: &[App], out: &mut Outcome) -> Vec<bool> {
     // 1. ask every process of every app to quit, as a sign-out would
     let mut tops: Vec<Option<act::H>> = Vec::with_capacity(apps.len());
     let mut rm: Vec<RmUniqueProcess> = Vec::new();
-    for (r, members, _) in &apps {
-        let p = t.procs[*r];
-        tops.push(act::open(p.pid, p.create, SYNCHRONIZE | PROCESS_TERMINATE).ok());
-        for &i in members {
-            let q = t.procs[i];
-            rm.push(RmUniqueProcess { pid: q.pid, start_low: q.create as u32, start_high: (q.create >> 32) as u32 });
+    for a in apps {
+        tops.push(act::open(a.root.0, a.root.1, SYNCHRONIZE | PROCESS_TERMINATE).ok());
+        for &(pid, create, _) in &a.members {
+            rm.push(RmUniqueProcess { pid, start_low: create as u32, start_high: (create >> 32) as u32 });
         }
     }
     let mut sess = 0u32;
@@ -306,58 +376,49 @@ pub fn close_all(cfg: &Config, prefs: &Prefs, me: u32, dry: bool, only: Option<&
     // 2. still showing a window: asking to save, leave it. The rest: terminate.
     let wins_after = act::top_windows();
     let mut kept = vec![false; apps.len()];
-    for (k, (r, members, _)) in apps.iter().enumerate() {
+    for (k, a) in apps.iter().enumerate() {
         let gone = tops[k].as_ref().is_none_or(|h| unsafe { WaitForSingleObject(h.0, 0) } == 0);
-        if !gone && members.iter().any(|&i| act::has_window(&wins_after, t.procs[i].pid)) {
+        if !gone && a.members.iter().any(|m| act::has_window(&wins_after, m.0)) {
             kept[k] = true;
-            out.left_open.push(String::from_utf16_lossy(t.name(*r)));
+            out.left_open.push(a.info.name.clone());
             continue;
         }
         // deepest first, so nothing respawns a child mid-close
-        let mut order: Vec<(u32, usize)> = members
-            .iter()
-            .map(|&i| {
-                let (mut k2, mut d) = (i, 0u32);
-                while k2 != *r && d < 64 {
-                    match c.parent(t, k2) {
-                        Some(p) => {
-                            k2 = p;
-                            d += 1;
-                        }
-                        None => break,
-                    }
-                }
-                (d, i)
-            })
-            .collect();
-        order.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-        for (_, i) in order {
-            let p = t.procs[i];
-            match act::open(p.pid, p.create, PROCESS_TERMINATE) {
+        for &(pid, create, _) in a.members.iter().rev() {
+            let is_root = pid == a.root.0 && create == a.root.1;
+            match act::open(pid, create, PROCESS_TERMINATE) {
                 Ok(h) => {
-                    if unsafe { TerminateProcess(h.0, 1) } == 0 && i == *r {
-                        out.failed.push(String::from_utf16_lossy(t.name(i)));
+                    if unsafe { TerminateProcess(h.0, 1) } == 0 && is_root {
+                        out.failed.push(a.info.name.clone());
                     }
                 }
                 Err(OpenErr::Gone) => {}
-                Err(_) if i == *r => out.failed.push(String::from_utf16_lossy(t.name(i))),
+                Err(_) if is_root => out.failed.push(a.info.name.clone()),
                 Err(_) => {}
             }
         }
     }
+    kept
+}
+
+/// After `close` (apps and `out.closed` in the same order): what stayed open isn't closed.
+/// Drops it from `out.closed` and, if `record`, from closed.txt so Relaunch starts no second copy.
+fn settle(kept: &[bool], out: &mut Outcome, record: bool) {
     let mut k = 0;
     out.closed.retain(|_| {
         let keep = !kept[k];
         k += 1;
         keep
     });
-    // what stayed open isn't closed: Relaunch must not start a second copy
-    if !out.left_open.is_empty() {
+    if record && kept.iter().any(|&x| x) {
         let mut all = recall();
         all.retain(|x| !out.left_open.iter().any(|n| n.eq_ignore_ascii_case(&x.name)) || out.closed.iter().any(|c| c.exe.eq_ignore_ascii_case(&x.exe)));
         write_all(&all);
     }
+}
 
+/// Waits for Windows to reclaim memory, then fills `freed_ram` and `freed_vram`.
+fn measure(out: &mut Outcome, ram0: i64, vram0: Option<i64>) {
     std::thread::sleep(Duration::from_millis(1500));
     let (ram1, _) = act::mem();
     out.freed_ram = ram1 - ram0;
@@ -365,8 +426,270 @@ pub fn close_all(cfg: &Config, prefs: &Prefs, me: u32, dry: bool, only: Option<&
         (Some(a), Some(b)) => a - b,
         _ => 0,
     };
+}
+
+/// Decides what AI Mode closes and, unless `dry`, closes it. `only`: restrict to one exe
+/// name and what it started (for testing on a harmless app).
+pub fn close_all(cfg: &Config, prefs: &Prefs, me: u32, dry: bool, only: Option<&str>) -> Result<Outcome, String> {
+    let (ram0, _) = act::mem();
+    let vram0 = vram_used();
+    let apps = plan(cfg, prefs, me, !prefs.ai_closes_games, only, false)?;
+    let mut out = Outcome::default();
+    out.closed = apps.iter().map(|a| a.info.clone()).collect();
+    if dry || apps.is_empty() {
+        return Ok(out);
+    }
+    // recorded before anything closes: if we're stopped midway, Relaunch still knows
+    remember(&out.closed);
+    let kept = close(&apps, &mut out);
+    settle(&kept, &mut out, true);
+    measure(&mut out, ram0, vram0);
     Ok(out)
 }
+
+/// AI Workload bytes of discrete-GPU memory above which an app is closed, not paused: a
+/// paused app keeps its VRAM and the AI model needs it.
+const VRAM_CLOSE_BYTES: u64 = 200 << 20;
+
+/// Serializes every read-modify-write of paused.txt inside this process, and keeps
+/// pause_all's journal-then-suspend and resume_all from interleaving.
+static PAUSED_LOCK: Mutex<()> = Mutex::new(());
+
+/// AI Workload: pauses (suspends and trims) every app AI Mode would close. Apps over 200 MiB
+/// of discrete-GPU memory and [no-pause] apps are closed instead (recorded in closed.txt, so
+/// leaving AI Workload relaunches them by their choice). Apps in a call and the clipboard
+/// owner (a paused one hangs every paste) keep running and are reported in `left_open`.
+/// Every pause is journaled in paused.txt before anything is suspended.
+pub fn pause_all(cfg: &Config, prefs: &Prefs, me: u32, dry: bool, only: Option<&str>) -> Result<Outcome, String> {
+    let (ram0, _) = act::mem();
+    let vram0 = vram_used();
+    let apps = plan(cfg, prefs, me, !prefs.ai_closes_games, only, true)?;
+    let calls = crate::offload::apps_in_call();
+    let clip = act::window_pid(unsafe { GetClipboardOwner() });
+    let already: Vec<(u32, i64)> = read_paused().iter().map(|l| (l.pid, l.create)).collect();
+    let mut out = Outcome::default();
+    let (mut to_close, mut to_pause): (Vec<App>, Vec<App>) = (Vec::new(), Vec::new());
+    for a in apps {
+        if a.names.iter().any(|n| calls.contains(n)) || (clip != 0 && a.members.iter().any(|m| m.0 == clip)) {
+            out.left_open.push(a.info.name.clone());
+        } else if already.contains(&a.root) {
+            // paused by an earlier run: suspending again would need two resumes
+        } else if a.vram > VRAM_CLOSE_BYTES || a.names.iter().any(|n| cfg.no_pause.iter().any(|x| **x == **n)) {
+            to_close.push(a);
+        } else {
+            to_pause.push(a);
+        }
+    }
+    out.closed = to_close.iter().map(|a| a.info.clone()).collect();
+    if dry {
+        out.paused = to_pause.iter().map(|a| a.info.name.clone()).collect();
+        return Ok(out);
+    }
+    if to_close.is_empty() && to_pause.is_empty() {
+        return Ok(out);
+    }
+    // journal everything before touching anything: a crash can never leave an app suspended
+    // without a line that resume_all can undo. The lock is held until every pause is done, so
+    // a resume_all on another thread (sign-out, exit) can't drop a line before its pause.
+    let guard = PAUSED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // only what this run journals is suspended: a process already in paused.txt is paused
+    // already, and a second suspend would outlast resume_all's single resume
+    let mut mine: Vec<(u32, i64)> = Vec::new();
+    if !to_pause.is_empty() {
+        let mut all = read_paused();
+        for a in &to_pause {
+            for &(pid, create, _) in &a.members {
+                if !all.iter().any(|l| l.pid == pid && l.create == create) {
+                    let root = (pid, create) == a.root;
+                    all.push(PausedLine { pid, create, name: a.info.name.clone(), mb: if root { a.mb } else { 0 } });
+                    mine.push((pid, create));
+                }
+            }
+        }
+        write_paused(&all).map_err(|e| format!("paused.txt: {e} (nothing was paused)"))?;
+    }
+    if !to_close.is_empty() {
+        remember(&out.closed);
+    }
+
+    let mut unpaused: Vec<(u32, i64)> = Vec::new();
+    for a in &to_pause {
+        let (mut root_ok, mut skip) = (false, false);
+        for &(pid, create, _) in &a.members {
+            if !mine.contains(&(pid, create)) {
+                continue;
+            }
+            if skip {
+                unpaused.push((pid, create));
+                continue;
+            }
+            let is_root = (pid, create) == a.root;
+            match act::pause_pid(pid, create) {
+                Ok(()) => root_ok |= is_root,
+                Err(OpenErr::Gone) => unpaused.push((pid, create)),
+                Err(e) => {
+                    out.failed.push(format!("{}: pause failed: {}", a.info.name, e.text()));
+                    unpaused.push((pid, create));
+                    skip = is_root; // a root that won't pause: leave its helpers running too
+                }
+            }
+        }
+        if root_ok {
+            out.paused.push(a.info.name.clone());
+        }
+    }
+    // what wasn't suspended leaves paused.txt: resume_all must not resume what nobody paused,
+    // nor fail on it at every call (an elevated app denies the resume as it denied the pause)
+    if !unpaused.is_empty() {
+        let mut rest = read_paused();
+        rest.retain(|l| !unpaused.contains(&(l.pid, l.create)));
+        if let Err(e) = write_paused(&rest) {
+            out.failed.push(format!("paused.txt: {e}"));
+        }
+    }
+    drop(guard);
+    if !to_close.is_empty() {
+        let kept = close(&to_close, &mut out);
+        settle(&kept, &mut out, true);
+    }
+    measure(&mut out, ram0, vram0);
+    Ok(out)
+}
+
+/// Closes idle bloat, in every mode: top-level apps whose choice is "Stay closed", not used in
+/// the last `idle_s` seconds (`recent`: lowercase exe names used since, root alive that long),
+/// holding at least `min_mb` MB and not in a call. Games are always kept. They are not
+/// recorded for Relaunch: they stay closed. Apps asking to save are left open and reported.
+pub fn close_bloat(cfg: &Config, prefs: &Prefs, me: u32, recent: &[String], idle_s: u64, min_mb: u64) -> Result<Outcome, String> {
+    let mut apps = plan(cfg, prefs, me, true, None, false)?;
+    let calls = crate::offload::apps_in_call();
+    apps.retain(|a| {
+        let lower = a.info.name.to_ascii_lowercase();
+        prefs.choice(cfg, &a.info.name) == Choice::StayClosed
+            && a.top_level
+            && !recent.contains(&lower)
+            && a.root_age_s >= idle_s
+            && a.mb >= min_mb
+            && !a.names.iter().any(|n| calls.contains(n))
+    });
+    let mut out = Outcome::default();
+    if apps.is_empty() {
+        return Ok(out);
+    }
+    out.closed = apps.iter().map(|a| a.info.clone()).collect();
+    let kept = close(&apps, &mut out);
+    settle(&kept, &mut out, false);
+    Ok(out)
+}
+
+/// One process AI Workload suspended: `pid\tcreate\tappname\tmb` in paused.txt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PausedLine {
+    pid: u32,
+    create: i64,
+    name: String,
+    /// The app's memory on its root's line, 0 on its helpers' lines.
+    mb: u64,
+}
+
+fn paused_path() -> std::path::PathBuf {
+    act::journal_path().with_file_name("paused.txt")
+}
+
+fn format_paused(l: &PausedLine) -> String {
+    format!("{}\t{}\t{}\t{}\n", l.pid, l.create, l.name.replace(['\t', '\r', '\n'], " "), l.mb)
+}
+
+fn parse_paused(line: &str) -> Option<PausedLine> {
+    let mut f = line.splitn(4, '\t');
+    Some(PausedLine { pid: f.next()?.parse().ok()?, create: f.next()?.parse().ok()?, name: f.next()?.into(), mb: f.next()?.trim().parse().ok()? })
+}
+
+fn read_paused() -> Vec<PausedLine> {
+    let Ok(text) = std::fs::read_to_string(paused_path()) else { return Vec::new() };
+    text.lines().filter_map(parse_paused).collect()
+}
+
+/// Rewrites paused.txt atomically (tmp + rename); removes it when there is nothing left.
+fn write_paused(all: &[PausedLine]) -> Result<(), String> {
+    let p = paused_path();
+    if all.is_empty() {
+        return match std::fs::remove_file(&p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        };
+    }
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let s: String = all.iter().map(format_paused).collect();
+    let tmp = p.with_extension("tmp");
+    std::fs::write(&tmp, s).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &p).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// An app that is paused now.
+pub struct Paused {
+    pub name: String,
+    pub mb: u64,
+}
+
+fn group_paused(lines: &[PausedLine]) -> Vec<Paused> {
+    let mut out: Vec<Paused> = Vec::new();
+    for l in lines {
+        match out.iter_mut().find(|p| p.name.eq_ignore_ascii_case(&l.name)) {
+            Some(p) => p.mb += l.mb,
+            None => out.push(Paused { name: l.name.clone(), mb: l.mb }),
+        }
+    }
+    out
+}
+
+/// The apps AI Workload paused and nothing resumed yet, grouped by app name.
+pub fn paused() -> Vec<Paused> {
+    group_paused(&read_paused())
+}
+
+/// Resumes every journaled process once (one that is gone counts as done). Lines that failed
+/// stay in paused.txt for another try; the file goes when empty. Safe to call any time.
+/// Returns (resumed app names, failures as "name: reason").
+pub fn resume_all() -> (Vec<String>, Vec<String>) {
+    let (mut resumed, mut failed) = (Vec::new(), Vec::new());
+    // first, and held throughout: pause_all journals and suspends under this lock, so a line
+    // is never dropped here while its process is still about to be suspended there
+    let _g = PAUSED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let lines = read_paused();
+    if lines.is_empty() {
+        return (resumed, failed);
+    }
+    let mut done: Vec<(u32, i64)> = Vec::new();
+    let mut seen: Vec<(u32, i64)> = Vec::new();
+    for l in &lines {
+        let key = (l.pid, l.create);
+        if seen.contains(&key) {
+            continue; // a duplicate line: never resume the same process twice
+        }
+        seen.push(key);
+        match act::resume_pid(l.pid, l.create) {
+            Ok(()) => {
+                done.push(key);
+                if !resumed.contains(&l.name) {
+                    resumed.push(l.name.clone());
+                }
+            }
+            Err(OpenErr::Gone) => done.push(key),
+            Err(e) => failed.push(format!("{}: {}", l.name, e.text())),
+        }
+    }
+    // re-read: anything journaled since (by another process) stays
+    let mut rest = read_paused();
+    rest.retain(|l| !done.contains(&(l.pid, l.create)));
+    if let Err(e) = write_paused(&rest) {
+        failed.push(format!("paused.txt: {e}"));
+    }
+    (resumed, failed)
+}
+
 
 fn closed_path() -> std::path::PathBuf {
     act::journal_path().with_file_name("closed.txt")
@@ -520,5 +843,26 @@ mod tests {
         assert!(is_console_exe(&format!(r"{sysroot}\System32\cmd.exe")));
         assert!(!is_console_exe(&format!(r"{sysroot}\explorer.exe")));
         assert!(!is_console_exe(r"C:\does\not\exist.exe"));
+    }
+
+    #[test]
+    fn paused_line_round_trip() {
+        let l = PausedLine { pid: 4242, create: 133_800_000_000_000_000, name: "Visual Studio Code.exe".into(), mb: 812 };
+        let s = format_paused(&l);
+        assert!(s.ends_with('\n'));
+        assert_eq!(parse_paused(s.trim_end_matches('\n')), Some(l));
+        assert_eq!(parse_paused("12\tnot-a-number\tx\t1"), None);
+        // tabs in a name cannot break the format
+        let t = PausedLine { pid: 1, create: 2, name: "a\tb".into(), mb: 0 };
+        assert_eq!(parse_paused(format_paused(&t).trim_end()).unwrap().name, "a b");
+    }
+
+    #[test]
+    fn paused_apps_group_by_name() {
+        let line = |pid, name: &str, mb| PausedLine { pid, create: 1, name: name.into(), mb };
+        let g = group_paused(&[line(1, "Zen.exe", 500), line(2, "Spotify.exe", 90), line(3, "zen.exe", 0), line(4, "Zen.exe", 120)]);
+        assert_eq!(g.len(), 2);
+        assert_eq!((g[0].name.as_str(), g[0].mb), ("Zen.exe", 620));
+        assert_eq!((g[1].name.as_str(), g[1].mb), ("Spotify.exe", 90));
     }
 }

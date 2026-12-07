@@ -332,6 +332,30 @@ Asked for: "Opus review of apps if there's a connection to the internet and a va
   - First real run: 31 s, 43 decisions. It set CurseForge, Hydra, Epic and Riot to Relaunch, overriding `[no-relaunch]`. That led to the config protection.
   - After the fix: 3 turns, 19 s, $0.09 at API prices, 18 decisions. Fan and pump software stays Never close (from config), Claude's MCP helpers and telemetry Stay closed, SignalRGB and Deadlock Mod Manager Relaunch.
 
+## Four modes, AI Workload pauses, a real window (2026-12-06, 20:30)
+
+Asked for: a movable window with a taskbar button, a full-page view, and four modes: Passive, Normal, Aggressive, and AI Workload ("special, pausing everything"), shown as a wide but thin bar under the other three.
+
+Decided with you:
+- **AI Workload pauses instead of closing.** Apps still holding over 200 MB on the 5080 are closed instead, because pausing doesn't free VRAM.
+- **Passive kills the heaviest, least used apps** (CurseForge, Deadlock Mod Manager…).
+
+What each mode does (each includes the one before it):
+
+| Mode | What it does |
+|---|---|
+| Passive | Closes idle bloat: top-level "Stay closed" apps not in front for 10 min, 150 MB+. A game's launchers count as in use while it runs. |
+| Normal | Adds efficiency mode for background apps (the old "Efficient"). |
+| Aggressive | Idle priority plus trimmed memory; bloat goes after 2 min from 50 MB. |
+| AI Workload | Pauses every app but Windows, the AI apps and Never close. Closes 5080 VRAM holders (> 200 MB) and `[no-pause]` apps. Leaves apps in a call and the clipboard owner running. Leaving it resumes everything and relaunches what it closed. |
+
+- **`[no-pause]`:** Discord, ShareX, Flow Launcher, Wox, Listary, Ditto. A paused process with a low-level keyboard or mouse hook makes every key press wait for the hook's timeout, until Windows drops the hook. Those apps get closed instead.
+- **Crash safety:** paused.txt is written before anything is suspended. The agent resumes everything in it at start, at exit, and when Windows asks to sign out (a paused app can't answer).
+- **Built with Super Army:**
+  - Opus built the UI (ui.rs): taskbar window, movable header, full page with three columns, 4 modes plus the AI bar.
+  - Sonnet built the engine (aimode.rs, act.rs, rules.rs, config.txt): a shared `plan()` and `close()`, `pause_all`, `resume_all`, `close_bloat`.
+  - I wrote the agent wiring.
+
 ## Next steps
 
 1. **Watcher cost:** at 5-6 ms per snapshot, polling every 4 s costs ~0.15% of one core, over the < 0.1% budget. Drive it by events instead: `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` for games (zero cost while idle), plus a slow 15-30 s poll for LM Studio's model server. Measure before and after.
