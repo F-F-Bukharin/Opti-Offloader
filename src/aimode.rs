@@ -168,11 +168,18 @@ fn plan(cfg: &Config, prefs: &Prefs, me: u32, keep_games: bool, only: Option<&st
     let windowed = |i: usize| act::has_window(&wins, t.procs[i].pid);
     // kept because an app above it is kept: your essentials, or a [protect] app that isn't
     // part of Windows (OBS's recorder, PowerToys' modules, NVIDIA Broadcast's helpers)
+    // command-line work: a terminal or shell, and whatever runs in it (a build, a script,
+    // Claude Code's tools), is something you started and are waiting on
+    const CONSOLE: [&str; 9] =
+        ["windowsterminal.exe", "openconsole.exe", "conhost.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe", "sh.exe", "wsl.exe"];
     let kept_by_ancestor = |i: usize| -> bool {
         let mut k = i;
         for _ in 0..16 {
             let name = String::from_utf16_lossy(t.name(k));
-            if prefs.choice(cfg, &name) == Choice::NeverClose || (Config::listed(&cfg.protect, t.name(k)) && !in_windows[k]) {
+            if prefs.choice(cfg, &name) == Choice::NeverClose
+                || (Config::listed(&cfg.protect, t.name(k)) && !in_windows[k])
+                || CONSOLE.iter().any(|s| eq_name(t.name(k), s))
+            {
                 return true;
             }
             match c.parent(t, k) {
