@@ -211,6 +211,9 @@ struct Agent {
     /// never slowed, never killed as unused.
     sounding: Vec<String>,
     heard: Vec<(String, Instant)>,
+    /// Lowercase exe names of apps with audio open on a Bluetooth device (headset, speaker,
+    /// its mic): never slowed, killed or restarted, so the headset never drops.
+    bluetooth: Vec<String>,
     /// What the last sweep spared and why, to log only changes.
     last_spared: Vec<String>,
     /// Lowercase exe names of the launchers a running game was started from (Epic for
@@ -374,7 +377,7 @@ impl Agent {
         for i in 0..n {
             // in a call or playing sound (music, a video): efficiency mode's slow cores and timer
             // coalescing make audio and video stutter, so these run free like the app in front
-            let calling = self.in_call.iter().chain(&self.sounding).any(|x| eq_name(t.name(i), x));
+            let calling = self.in_call.iter().chain(&self.sounding).chain(&self.bluetooth).any(|x| eq_name(t.name(i), x));
             if t.name(i) == t.name(fi) || calling {
                 free[i] = true;
                 continue;
@@ -746,6 +749,21 @@ impl Agent {
         }
         // one reading can fall in a pause between songs: audible in the last 45 s counts
         self.heard.retain(|(_, at)| at.elapsed().as_secs() < 45);
+        let bt = crate::audio::bluetooth_pids();
+        let mut bt_names: Vec<String> = Vec::new();
+        for i in 0..t.procs.len() {
+            // a listener (SignalRGB's loopback) doesn't own the headset: closing it can't drop it
+            if bt.binary_search(&t.procs[i].pid).is_ok() && !Config::listed(&self.cfg.listens, t.name(i)) {
+                let n = String::from_utf16_lossy(t.name(i)).to_ascii_lowercase();
+                if !bt_names.contains(&n) {
+                    bt_names.push(n);
+                }
+            }
+        }
+        if bt_names != self.bluetooth && !bt_names.is_empty() {
+            self.log.line(&format!("Bluetooth audio (never touched): {}", bt_names.join(", ")));
+        }
+        self.bluetooth = bt_names;
         let names: Vec<String> = self.heard.iter().map(|(n, _)| n.clone()).collect();
         if names != self.sounding {
             self.log.line(&format!("playing sound (never slowed): {}", if names.is_empty() { "none".into() } else { names.join(", ") }));
@@ -803,6 +821,7 @@ impl Agent {
         busy.extend(self.given_up.iter().cloned());
         let t = &self.snap.t;
         busy.extend(self.sounding.iter().cloned());
+        busy.extend(self.bluetooth.iter().cloned());
         // the running game's own launcher (Epic for Fortnite, Steam for Deadlock) and its
         // helpers (steamwebhelper: the overlay) keep it running: in use. Other launchers aren't.
         busy.extend(self.game_launchers.iter().cloned());
@@ -990,6 +1009,9 @@ impl Agent {
                 self.log.line(&format!("AI Workload closed {} apps: {}", closed.len(), closed.join(", ")));
                 if !o.left_open.is_empty() {
                     self.log.line(&format!("AI Workload left running: {}", o.left_open.join(", ")));
+                }
+                if !o.spared.is_empty() {
+                    self.log.line(&format!("AI Workload spared: {}", o.spared.join(", ")));
                 }
                 if !o.failed.is_empty() {
                     self.log.line(&format!("AI Workload failed on: {}", o.failed.join(", ")));
@@ -1610,6 +1632,7 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
             in_call: Vec::new(),
             sounding: Vec::new(),
             heard: Vec::new(),
+            bluetooth: Vec::new(),
             last_spared: Vec::new(),
             game_launchers: Vec::new(),
             normalized: Vec::new(),
@@ -1887,6 +1910,10 @@ pub fn main(mut args: Vec<String>) -> i32 {
                     s.push_str(&format!("{k:>2}  {pid}  {name}  {peak:.5}\n"));
                 }
                 std::thread::sleep(Duration::from_millis(200));
+            }
+            for pid in crate::audio::bluetooth_pids() {
+                let name = (0..snap.t.procs.len()).find(|&i| snap.t.procs[i].pid == pid).map(|i| String::from_utf16_lossy(snap.t.name(i))).unwrap_or_default();
+                s.push_str(&format!("bluetooth  {pid}  {name}\n"));
             }
             let file = data_dir().join("audio.txt");
             let _ = std::fs::create_dir_all(data_dir());

@@ -520,8 +520,19 @@ pub fn close_all(cfg: &Config, prefs: &Prefs, me: u32, dry: bool, only: Option<&
     let vram0 = vram_used();
     let since = filetime_now();
     let mut apps = plan(cfg, prefs, me, !prefs.ai_closes_games, only)?;
-    describe(&mut apps);
     let mut out = Outcome::default();
+    // an app with audio open on a Bluetooth device stays: closing it makes the headset switch
+    // profiles and drop
+    let bt = crate::audio::bluetooth_pids();
+    apps.retain(|a| {
+        let listener = a.names.iter().any(|n| cfg.listens.iter().any(|l| **l == **n));
+        let keep = !listener && a.members.iter().any(|m| bt.binary_search(&m.0).is_ok());
+        if keep {
+            out.spared.push(format!("{} (Bluetooth audio)", a.info.name));
+        }
+        !keep
+    });
+    describe(&mut apps);
     out.closed = apps.iter().map(|a| a.info.clone()).collect();
     if dry || apps.is_empty() {
         return Ok(out);

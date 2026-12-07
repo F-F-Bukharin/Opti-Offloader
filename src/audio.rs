@@ -14,7 +14,32 @@ unsafe extern "system" {
     fn CoIncrementMTAUsage(cookie: *mut *mut c_void) -> i32;
     fn CoCreateInstance(clsid: *const Guid, outer: *mut c_void, ctx: u32, iid: *const Guid, out: *mut *mut c_void) -> i32;
     fn CoUninitialize();
+    fn PropVariantClear(pv: *mut PropVariant) -> i32;
 }
+
+/// PROPVARIANT (x64), enough of it to read a VT_LPWSTR.
+#[repr(C)]
+struct PropVariant {
+    vt: u16,
+    r1: u16,
+    r2: u16,
+    r3: u16,
+    ptr: *mut u16,
+    pad: usize,
+}
+const _: () = assert!(size_of::<PropVariant>() == 24);
+
+/// PROPERTYKEY.
+#[repr(C)]
+struct PropertyKey {
+    fmtid: Guid,
+    pid: u32,
+}
+/// PKEY_Device_EnumeratorName: "BTHENUM" / "BTHHFENUM" / "BTHLEDEVICE" for Bluetooth audio.
+const PKEY_DEVICE_ENUMERATOR_NAME: PropertyKey =
+    PropertyKey { fmtid: Guid(0xa45c_254e, 0xdf1c, 0x4efd, [0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0]), pid: 24 };
+const VT_LPWSTR: u16 = 31;
+const STGM_READ: u32 = 0;
 
 #[repr(C)]
 struct Guid(u32, u16, u16, [u8; 8]);
@@ -43,6 +68,8 @@ const SLOT_ENUM_AUDIO_ENDPOINTS: usize = 3; // IMMDeviceEnumerator::EnumAudioEnd
 const SLOT_DEVICES_GET_COUNT: usize = 3; // IMMDeviceCollection::GetCount
 const SLOT_DEVICES_ITEM: usize = 4; // IMMDeviceCollection::Item
 const SLOT_ACTIVATE: usize = 3; // IMMDevice::Activate
+const SLOT_OPEN_PROPERTY_STORE: usize = 4; // IMMDevice::OpenPropertyStore
+const SLOT_PROPERTY_GET_VALUE: usize = 5; // IPropertyStore::GetValue (GetCount 3, GetAt 4)
 // IAudioSessionManager2: IAudioSessionManager::GetAudioSessionControl 3, GetSimpleAudioVolume 4.
 const SLOT_GET_SESSION_ENUMERATOR: usize = 5; // IAudioSessionManager2::GetSessionEnumerator
 const SLOT_SESSIONS_GET_COUNT: usize = 3; // IAudioSessionEnumerator::GetCount
@@ -65,6 +92,9 @@ type GetSession = unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) 
 type GetState = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
 type GetProcessId = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
 type GetPeakValue = unsafe extern "system" fn(*mut c_void, *mut f32) -> i32;
+type OpenPropertyStore = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+type PropertyGetValue = unsafe extern "system" fn(*mut c_void, *const PropertyKey, *mut PropVariant) -> i32;
+const E_CAPTURE: i32 = 1; // EDataFlow::eCapture
 
 /// An owned COM interface pointer, released exactly once when dropped, on every path.
 struct Com(*mut c_void);
@@ -110,16 +140,42 @@ pub fn playing_pids() -> Vec<u32> {
     pids
 }
 
+/// Pids with an active audio stream on a Bluetooth device, speakers or microphone (a
+/// Bluetooth headset), sorted and deduped. Restarting or killing one makes the headset switch
+/// profiles and drop for a moment, so these apps are left alone.
+pub fn bluetooth_pids() -> Vec<u32> {
+    let mut all: Vec<(u32, f32)> = Vec::new();
+    with_com(|| {
+        for flow in [E_RENDER, E_CAPTURE] {
+            // SAFETY: inside with_com's apartment; every interface is a dropped Com.
+            unsafe { collect_flow(flow, true, &mut all) };
+        }
+    });
+    let mut pids: Vec<u32> = all.into_iter().map(|s| s.0).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
 /// (pid, peak level 0..1) of every active session on every active render endpoint, unsorted.
 pub fn session_peaks() -> Vec<(u32, f32)> {
+    let mut out = Vec::new();
+    // SAFETY: inside with_com's apartment; every interface is a `Com` dropped before it ends.
+    with_com(|| unsafe {
+        collect_flow(E_RENDER, false, &mut out);
+    });
+    out
+}
+
+/// Runs `f` with COM initialised on this thread (multithreaded), undone afterwards when this
+/// call did it; does nothing if COM can't be set up.
+fn with_com(f: impl FnOnce()) {
     // Keep the MTA alive for the life of the process (never decremented). Without it, each
     // call's CoUninitialize tears the apartment down and reloads the audio DLLs next time:
     // measured 7.6 ms/call and ~2 KB of private memory lost per call (1200 calls), against
     // 4.3 ms/call and ~0.1 KB/call, mostly flat (4000 calls), with the apartment kept.
     static MTA: Once = Once::new();
-    let mut pids = Vec::new();
-    // SAFETY: CoInitializeEx/CoUninitialize are balanced on this thread; every interface
-    // collect() obtains is a `Com` dropped before it returns, so before CoUninitialize.
+    // SAFETY: CoInitializeEx/CoUninitialize are balanced on this thread.
     unsafe {
         MTA.call_once(|| {
             let mut cookie = null_mut();
@@ -128,25 +184,25 @@ pub fn session_peaks() -> Vec<(u32, f32)> {
         let hr = CoInitializeEx(null(), COINIT_MULTITHREADED);
         let owns = hr >= 0; // S_OK or S_FALSE: this call holds a reference to undo
         if !owns && hr != RPC_E_CHANGED_MODE {
-            return pids; // RPC_E_CHANGED_MODE: the thread already has COM (STA); use it
+            return; // RPC_E_CHANGED_MODE: the thread already has COM (STA); use it
         }
-        collect(&mut pids); // None (no endpoint list) leaves pids empty
+        f();
         if owns {
             CoUninitialize();
         }
     }
-    pids
 }
 
-/// Walks every active render endpoint. None if the endpoint list itself can't be read.
-unsafe fn collect(out: &mut Vec<(u32, f32)>) -> Option<()> {
+/// Walks every active endpoint of one direction (speakers or microphones); with `bt_only`,
+/// only Bluetooth ones. None if the endpoint list itself can't be read.
+unsafe fn collect_flow(flow: i32, bt_only: bool, out: &mut Vec<(u32, f32)>) -> Option<()> {
     // SAFETY: each call goes through the vtable slot of the interface it was obtained as.
     unsafe {
         let enumerator = Com::from_call(|pp| {
             CoCreateInstance(&CLSID_MM_DEVICE_ENUMERATOR, null_mut(), CLSCTX_ALL, &IID_IMM_DEVICE_ENUMERATOR, pp)
         })?;
         let enum_endpoints: EnumAudioEndpoints = transmute(enumerator.slot(SLOT_ENUM_AUDIO_ENDPOINTS));
-        let devices = Com::from_call(|pp| enum_endpoints(enumerator.0, E_RENDER, DEVICE_STATE_ACTIVE, pp))?;
+        let devices = Com::from_call(|pp| enum_endpoints(enumerator.0, flow, DEVICE_STATE_ACTIVE, pp))?;
         let get_count: DevicesGetCount = transmute(devices.slot(SLOT_DEVICES_GET_COUNT));
         let mut n = 0u32;
         if get_count(devices.0, &mut n) < 0 {
@@ -155,13 +211,41 @@ unsafe fn collect(out: &mut Vec<(u32, f32)>) -> Option<()> {
         let item: DevicesItem = transmute(devices.slot(SLOT_DEVICES_ITEM));
         for i in 0..n {
             if let Some(device) = Com::from_call(|pp| item(devices.0, i, pp)) {
-                add_playing(&device, out);
+                if !bt_only || is_bluetooth(&device) {
+                    add_playing(&device, out);
+                }
             }
         }
     }
     Some(())
 }
 
+/// Whether an endpoint is a Bluetooth device: its enumerator is BTHENUM, BTHHFENUM (hands-free)
+/// or BTHLEDEVICE (LE Audio).
+unsafe fn is_bluetooth(device: &Com) -> bool {
+    // SAFETY: each call goes through the vtable slot of the interface it was obtained as; the
+    // PROPVARIANT is cleared on every path that filled it.
+    unsafe {
+        let open: OpenPropertyStore = transmute(device.slot(SLOT_OPEN_PROPERTY_STORE));
+        let Some(store) = Com::from_call(|pp| open(device.0, STGM_READ, pp)) else { return false };
+        let get: PropertyGetValue = transmute(store.slot(SLOT_PROPERTY_GET_VALUE));
+        let mut pv = PropVariant { vt: 0, r1: 0, r2: 0, r3: 0, ptr: null_mut(), pad: 0 };
+        if get(store.0, &PKEY_DEVICE_ENUMERATOR_NAME, &mut pv) < 0 {
+            return false;
+        }
+        let mut bt = false;
+        if pv.vt == VT_LPWSTR && !pv.ptr.is_null() {
+            let mut len = 0;
+            while len < 64 && *pv.ptr.add(len) != 0 {
+                len += 1;
+            }
+            let name = std::slice::from_raw_parts(pv.ptr, len);
+            bt = name.len() >= 3 && name[..3].iter().map(|&c| c as u8).eq(*b"BTH");
+        }
+        PropVariantClear(&mut pv);
+        bt
+    }
+}
 /// Pushes (pid, peak level) of every active session on one endpoint.
 unsafe fn add_playing(device: &Com, out: &mut Vec<(u32, f32)>) -> Option<()> {
     // SAFETY: each call goes through the vtable slot of the interface it was obtained as.
@@ -218,6 +302,17 @@ mod tests {
             let t = std::time::Instant::now();
             let v = playing_pids();
             println!("playing now: {v:?} in {:?}", t.elapsed());
+            assert!(sorted_unique(&v), "{v:?}");
+        }
+    }
+
+    /// Live: the Bluetooth walk (speakers and mics, property store) doesn't panic or leak a
+    /// PROPVARIANT, and answers sorted and unique.
+    #[test]
+    fn bluetooth_pids_sorted_and_unique() {
+        for _ in 0..2 {
+            let v = bluetooth_pids();
+            println!("bluetooth audio now: {v:?}");
             assert!(sorted_unique(&v), "{v:?}");
         }
     }
