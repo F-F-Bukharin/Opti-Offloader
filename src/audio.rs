@@ -1,6 +1,7 @@
-//! Which processes are playing sound right now: every active audio session on every
-//! active render endpoint (speakers, headphones, HDMI...), read through the Core Audio
-//! COM vtables. Lets the agent leave Spotify alone while a game runs.
+//! Which processes you can hear right now: every active audio session on every active
+//! render endpoint (speakers, headphones, HDMI...) whose level is above silence, read through
+//! the Core Audio COM vtables. An open but silent stream (Discord idle) doesn't count. Lets
+//! the agent leave Spotify, or a video in Zen, alone while a game runs.
 
 use std::ffi::c_void;
 use std::mem::transmute;
@@ -22,6 +23,9 @@ const CLSID_MM_DEVICE_ENUMERATOR: Guid = Guid(0xbcde_0395, 0xe52f, 0x467c, [0x8e
 const IID_IMM_DEVICE_ENUMERATOR: Guid = Guid(0xa956_64d2, 0x9614, 0x4f35, [0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6]);
 const IID_IAUDIO_SESSION_MANAGER2: Guid = Guid(0x77aa_99a0, 0x1bd6, 0x484f, [0x8b, 0xc7, 0x2c, 0x65, 0x4c, 0x9a, 0x9b, 0x6f]);
 const IID_IAUDIO_SESSION_CONTROL2: Guid = Guid(0xbfb7_ff88, 0x7239, 0x4fc9, [0x8f, 0xa2, 0x07, 0xc9, 0x50, 0xbe, 0x9c, 0x6d]);
+const IID_IAUDIO_METER_INFORMATION: Guid = Guid(0xc022_16f6, 0x8c67, 0x4b5b, [0x9d, 0x00, 0xd0, 0x08, 0xe7, 0x3e, 0x00, 0x64]);
+/// Peak level (0..1) above which a session is audible: -66 dB, above dithering noise.
+const AUDIBLE: f32 = 0.0005;
 
 const COINIT_MULTITHREADED: u32 = 0x0;
 const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
@@ -46,6 +50,7 @@ const SLOT_GET_STATE: usize = 3; // IAudioSessionControl::GetState
 // IAudioSessionControl2: IAudioSessionControl 3-11 (GetState .. UnregisterAudioSessionNotification),
 // GetSessionIdentifier 12, GetSessionInstanceIdentifier 13.
 const SLOT_GET_PROCESS_ID: usize = 14; // IAudioSessionControl2::GetProcessId
+const SLOT_GET_PEAK_VALUE: usize = 3; // IAudioMeterInformation::GetPeakValue
 
 type QueryInterface = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
 type Release = unsafe extern "system" fn(*mut c_void) -> u32;
@@ -58,6 +63,7 @@ type SessionsGetCount = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
 type GetSession = unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> i32;
 type GetState = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
 type GetProcessId = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+type GetPeakValue = unsafe extern "system" fn(*mut c_void, *mut f32) -> i32;
 
 /// An owned COM interface pointer, released exactly once when dropped, on every path.
 struct Com(*mut c_void);
@@ -91,7 +97,9 @@ impl Drop for Com {
     }
 }
 
-/// Pids with an active audio session on any active render endpoint, sorted and deduped.
+/// Pids with an audible session (active, level above silence) on any active render endpoint,
+/// sorted and deduped. One reading: a pause between songs reads as silent, so callers hold
+/// the answer for a while.
 /// Pid 0 (system sounds) is left out. Empty when Core Audio can't be reached; a device or
 /// session that fails to answer is skipped. Allocates only the result.
 pub fn playing_pids() -> Vec<u32> {
@@ -147,7 +155,7 @@ unsafe fn collect(out: &mut Vec<u32>) -> Option<()> {
     Some(())
 }
 
-/// Pushes the pid of every active session on one endpoint.
+/// Pushes the pid of every audible session on one endpoint.
 unsafe fn add_playing(device: &Com, out: &mut Vec<u32>) -> Option<()> {
     // SAFETY: each call goes through the vtable slot of the interface it was obtained as.
     unsafe {
@@ -173,7 +181,13 @@ unsafe fn add_playing(device: &Com, out: &mut Vec<u32>) -> Option<()> {
             let get_pid: GetProcessId = transmute(control2.slot(SLOT_GET_PROCESS_ID));
             let mut pid = 0u32;
             // AUDCLNT_S_NO_SINGLE_PROCESS is a success code: pid is then the session's first process
-            if get_pid(control2.0, &mut pid) >= 0 && pid != 0 {
+            if get_pid(control2.0, &mut pid) < 0 || pid == 0 {
+                continue;
+            }
+            let Some(meter) = Com::from_call(|pp| query(control.0, &IID_IAUDIO_METER_INFORMATION, pp)) else { continue };
+            let get_peak: GetPeakValue = transmute(meter.slot(SLOT_GET_PEAK_VALUE));
+            let mut peak = 0f32;
+            if get_peak(meter.0, &mut peak) >= 0 && peak > AUDIBLE {
                 out.push(pid);
             }
         }

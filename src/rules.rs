@@ -89,6 +89,9 @@ pub struct Config {
     pub relaunch: Vec<Box<str>>,
     /// ...and never these (bloat), even if they had a window open.
     pub no_relaunch: Vec<Box<str>>,
+    /// Audio-reactive apps (RGB, visualizer wallpapers): their audio session listens to what
+    /// plays, it isn't sound of their own, so it never counts as playing sound.
+    pub listens: Vec<Box<str>>,
 }
 
 /// Split off the first whitespace-separated token.
@@ -120,7 +123,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
         }
         if line.starts_with('[') && line.ends_with(']') {
             section = match &line[1..line.len() - 1] {
-                s @ ("apps" | "protect" | "ai" | "ai-protect" | "game-paths" | "not-games" | "services" | "offload" | "igpu" | "keep-gpu" | "launchers" | "essential" | "relaunch" | "no-relaunch") => s,
+                s @ ("apps" | "protect" | "ai" | "ai-protect" | "game-paths" | "not-games" | "services" | "offload" | "igpu" | "keep-gpu" | "launchers" | "essential" | "relaunch" | "no-relaunch" | "listens") => s,
                 other => return Err(format!("config line {}: unknown section [{}]", n + 1, other)),
             };
             continue;
@@ -176,6 +179,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "essential" => c.essential.push(lower()),
             "relaunch" => c.relaunch.push(lower()),
             "no-relaunch" => c.no_relaunch.push(lower()),
+            "listens" => c.listens.push(lower()),
             "igpu" => {
                 let (flag, rest) = token(line);
                 let (via, name) = match flag {
@@ -356,6 +360,7 @@ mod tests {
         assert!(c.igpu.iter().any(|(n, v)| &**n == "radeonsoftware.exe" && *v == Via::QtEnv));
         assert!(!c.igpu.iter().any(|(n, _)| &**n == "claude.exe"), "never restart the Claude app this tool may run in");
         assert!(c.relaunch.iter().any(|x| &**x == "wallpaper64.exe"));
+        assert!(c.listens.iter().any(|x| &**x == "signalrgb.exe"));
         assert!(c.no_relaunch.iter().any(|x| &**x == "deadlock-mod-manager.exe"));
     }
 

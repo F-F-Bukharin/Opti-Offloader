@@ -207,8 +207,15 @@ struct Agent {
     game_running: bool,
     /// Lowercase exe names of apps in a call (mic or camera in use): never slowed.
     in_call: Vec<String>,
-    /// Lowercase exe names of apps playing sound (checked every sweep): never slowed.
+    /// Lowercase exe names of apps you could hear in the last 45 s (checked every sweep):
+    /// never slowed, never killed as unused.
     sounding: Vec<String>,
+    heard: Vec<(String, Instant)>,
+    /// What the last sweep spared and why, to log only changes.
+    last_spared: Vec<String>,
+    /// Lowercase exe names of the launchers a running game was started from (Epic for
+    /// Fortnite): they and their helpers stay; other launchers don't.
+    game_launchers: Vec<String>,
     /// Processes we already lifted back to normal after they inherited efficiency mode.
     normalized: Vec<(u32, i64)>,
     prefs: Prefs,
@@ -322,6 +329,22 @@ impl Agent {
         let (s, _) = pick_session(&det, None);
         // Passive: the agent never kills, so no app is "killed by this mode" here.
         self.c.run(&self.cfg, &self.snap.t, Mode::Passive, s, &det.root, self.me);
+        let t = &self.snap.t;
+        let mut launchers: Vec<String> = Vec::new();
+        for &g in &det.games {
+            let mut k = g;
+            for _ in 0..16 {
+                let Some(p) = self.c.parent(t, k) else { break };
+                if Config::listed(&self.cfg.launchers, t.name(p)) {
+                    let n = String::from_utf16_lossy(t.name(p)).to_ascii_lowercase();
+                    if !launchers.contains(&n) {
+                        launchers.push(n);
+                    }
+                }
+                k = p;
+            }
+        }
+        self.game_launchers = launchers;
         true
     }
 
@@ -698,16 +721,20 @@ impl Agent {
     /// app in front does: the sound may come from a helper).
     fn note_sound(&mut self) {
         let pids = crate::audio::playing_pids();
+        let now = Instant::now();
         let t = &self.snap.t;
-        let mut names: Vec<String> = Vec::new();
         for i in 0..t.procs.len() {
-            if pids.binary_search(&t.procs[i].pid).is_ok() {
+            if pids.binary_search(&t.procs[i].pid).is_ok() && !Config::listed(&self.cfg.listens, t.name(i)) {
                 let n = String::from_utf16_lossy(t.name(i)).to_ascii_lowercase();
-                if !names.contains(&n) {
-                    names.push(n);
+                match self.heard.iter_mut().find(|(h, _)| *h == n) {
+                    Some(e) => e.1 = now,
+                    None => self.heard.push((n, now)),
                 }
             }
         }
+        // one reading can fall in a pause between songs: audible in the last 45 s counts
+        self.heard.retain(|(_, at)| at.elapsed().as_secs() < 45);
+        let names: Vec<String> = self.heard.iter().map(|(n, _)| n.clone()).collect();
         if names != self.sounding {
             self.log.line(&format!("playing sound (never slowed): {}", if names.is_empty() { "none".into() } else { names.join(", ") }));
         }
@@ -763,14 +790,13 @@ impl Agent {
         let mut busy = self.busy_names.clone();
         busy.extend(self.given_up.iter().cloned());
         let t = &self.snap.t;
-        if self.game_running {
-            // a game's launcher (Epic, Riot, Steam) and its helpers (steamwebhelper: the
-            // overlay) may be what keeps it running: count them as in use
-            busy.extend(self.cfg.launchers.iter().map(|l| l.to_ascii_lowercase()));
-            for i in 0..t.procs.len() {
-                if self.c.parent(t, i).is_some_and(|p| Config::listed(&self.cfg.launchers, t.name(p))) {
-                    busy.push(String::from_utf16_lossy(t.name(i)).to_ascii_lowercase());
-                }
+        busy.extend(self.sounding.iter().cloned());
+        // the running game's own launcher (Epic for Fortnite, Steam for Deadlock) and its
+        // helpers (steamwebhelper: the overlay) keep it running: in use. Other launchers aren't.
+        busy.extend(self.game_launchers.iter().cloned());
+        for i in 0..t.procs.len() {
+            if self.c.parent(t, i).is_some_and(|p| self.game_launchers.iter().any(|l| eq_name(t.name(p), l))) {
+                busy.push(String::from_utf16_lossy(t.name(i)).to_ascii_lowercase());
             }
         }
         if apps_idle.is_none() && ai_since_s.is_none() {
@@ -801,11 +827,9 @@ impl Agent {
         self.bloat_busy = true;
         let (cfg, prefs, me, hwnd) = (self.cfg.clone(), self.prefs.clone(), self.me, self.hwnd);
         std::thread::spawn(move || {
-            let sounding = crate::audio::playing_pids(); // sorted
             let s = aimode::Sweep {
                 used: &used,
                 busy: &busy,
-                sounding: &sounding,
                 bloat_idle_s: bloat_idle,
                 bloat_min_mb: bloat_mb,
                 apps_idle_s: apps_idle,
@@ -846,6 +870,12 @@ impl Agent {
                 }
                 if !o.left_open.is_empty() {
                     self.log.line(&format!("idle bloat left running: {}", o.left_open.join(", ")));
+                }
+                if o.spared != self.last_spared {
+                    if !o.spared.is_empty() {
+                        self.log.line(&format!("spared (would be killed, but in use): {}", o.spared.join(", ")));
+                    }
+                    self.last_spared = o.spared.clone();
                 }
                 if !o.failed.is_empty() {
                     self.log.line(&format!("idle bloat could not close: {}", o.failed.join(", ")));
@@ -1567,6 +1597,9 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
             game_running: false,
             in_call: Vec::new(),
             sounding: Vec::new(),
+            heard: Vec::new(),
+            last_spared: Vec::new(),
+            game_launchers: Vec::new(),
             normalized: Vec::new(),
             prefs,
             busy: false,

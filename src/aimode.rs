@@ -42,8 +42,10 @@ pub struct Closed {
 #[derive(Default)]
 pub struct Outcome {
     pub closed: Vec<Closed>,
-    /// Apps left running on purpose (idle bloat in a call).
+    /// Apps left running on purpose (a "Save changes?" prompt is up).
     pub left_open: Vec<String>,
+    /// Sweeps: big apps (200 MB+) the mode would kill but that are in use, with why.
+    pub spared: Vec<String>,
     pub failed: Vec<String>,
     /// Available RAM gained and discrete-GPU dedicated memory released, in bytes.
     pub freed_ram: i64,
@@ -195,6 +197,22 @@ fn plan(cfg: &Config, prefs: &Prefs, me: u32, keep_games: bool, only: Option<&st
         }
         false
     };
+    // the launchers a kept, running game was started from (Steam for Deadlock, Epic for
+    // Fortnite): their helpers (steamwebhelper: Steam's UI and overlay) stay; other launchers'
+    // helpers don't
+    let mut game_launcher = vec![false; n];
+    if keep_games {
+        for &g in &det.games {
+            let mut k = g;
+            for _ in 0..16 {
+                let Some(p) = c.parent(t, k) else { break };
+                if Config::listed(&cfg.launchers, t.name(p)) {
+                    game_launcher[p] = true;
+                }
+                k = p;
+            }
+        }
+    }
     let mut cand = vec![false; n];
     for i in 0..n {
         let p = t.procs[i];
@@ -218,7 +236,7 @@ fn plan(cfg: &Config, prefs: &Prefs, me: u32, keep_games: bool, only: Option<&st
         if kept_by_ancestor(i) || !under_only(i) {
             continue;
         }
-        if keep_games && !det.games.is_empty() && c.parent(t, i).is_some_and(|pi| Config::listed(&cfg.launchers, t.name(pi))) {
+        if c.parent(t, i).is_some_and(|pi| game_launcher[pi]) {
             continue; // a kept game's launcher helper (steamwebhelper: Steam's UI and overlay)
         }
         cand[i] = true;
@@ -520,11 +538,9 @@ pub fn close_all(cfg: &Config, prefs: &Prefs, me: u32, dry: bool, only: Option<&
 pub struct Sweep<'a> {
     /// (lowercase exe name, seconds since it was last the app in front).
     pub used: &'a [(String, u64)],
-    /// Lowercase exe names that count as in use whatever `used` says: busy on the CPU (a
-    /// download, a build, Claude working), or a running game's launcher and its helpers.
+    /// Lowercase exe names that count as in use whatever `used` says: audible, busy on the
+    /// CPU (a download, a build, Claude working), the running game's launcher and helpers.
     pub busy: &'a [String],
-    /// Processes playing sound, sorted: their apps stay (music while you play).
-    pub sounding: &'a [u32],
     /// "Stay closed" apps: killed after this many seconds unused, from this many MB.
     pub bloat_idle_s: u64,
     pub bloat_min_mb: u64,
@@ -545,11 +561,9 @@ pub fn close_idle(cfg: &Config, prefs: &Prefs, me: u32, s: &Sweep) -> Result<Out
     let since = filetime_now();
     let mut apps = plan(cfg, prefs, me, true, None)?;
     let calls = crate::offload::apps_in_call();
+    let mut spared: Vec<String> = Vec::new();
     apps.retain(|a| {
-        if a.game
-            || a.names.iter().any(|n| calls.contains(n) || s.busy.contains(n))
-            || a.members.iter().any(|m| s.sounding.binary_search(&m.0).is_ok())
-        {
+        if a.game {
             return false;
         }
         // seconds since any of its processes was in front; never in front = its whole life
@@ -561,12 +575,26 @@ pub fn close_idle(cfg: &Config, prefs: &Prefs, me: u32, s: &Sweep) -> Result<Out
         let unused = s.apps_idle_s.is_some_and(|t| matches!(choice, Choice::Auto | Choice::Relaunch) && a.top_level && unused_for(t));
         // never in front since it started (whole seconds: in front within its first second counts)
         let stray = s.ai_since_s.is_some_and(|t| a.root_age_s < t && last.is_none_or(|i| i > a.root_age_s) && !a.by_hand);
-        bloat || unused || stray
+        if !(bloat || unused || stray) {
+            return false;
+        }
+        let why = if a.names.iter().any(|n| calls.contains(n)) {
+            Some("in a call")
+        } else {
+            a.names.iter().find(|n| s.busy.contains(n)).map(|_| "in use: audible, busy or the game's launcher")
+        };
+        if let Some(why) = why {
+            if a.mb >= 200 {
+                spared.push(format!("{} ({why})", a.info.name));
+            }
+            return false;
+        }
+        true
     });
     // the app in front now is in use, whatever the list said a moment ago
     let fg = act::window_pid(unsafe { act::GetForegroundWindow() });
     apps.retain(|a| !a.members.iter().any(|m| m.0 == fg));
-    let mut out = Outcome::default();
+    let mut out = Outcome { spared, ..Outcome::default() };
     if apps.is_empty() {
         return Ok(out);
     }

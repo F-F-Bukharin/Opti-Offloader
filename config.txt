@@ -253,3 +253,13 @@ EpicGamesLauncher.exe
 copilotapp.exe
 msedge.exe
 deadlock-mod-manager.exe
+
+# Audio-reactive apps: they open an audio stream to listen to what you play (for lights or a
+# visualizer wallpaper), so Windows shows them as playing. They never count as playing sound.
+[listens]
+SignalRgb.exe
+wallpaper64.exe
+webwallpaper64.exe
+iCUE.exe
+OpenRGB.exe
+ArmouryCrate.exe
