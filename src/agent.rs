@@ -207,6 +207,8 @@ struct Agent {
     game_running: bool,
     /// Lowercase exe names of apps in a call (mic or camera in use): never slowed.
     in_call: Vec<String>,
+    /// Lowercase exe names of apps playing sound (checked every sweep): never slowed.
+    sounding: Vec<String>,
     /// Processes we already lifted back to normal after they inherited efficiency mode.
     normalized: Vec<(u32, i64)>,
     prefs: Prefs,
@@ -347,7 +349,9 @@ impl Agent {
         }
         let tree = !self.c.protected[root];
         for i in 0..n {
-            let calling = !self.in_call.is_empty() && self.in_call.iter().any(|x| eq_name(t.name(i), x));
+            // in a call or playing sound (music, a video): efficiency mode's slow cores and timer
+            // coalescing make audio and video stutter, so these run free like the app in front
+            let calling = self.in_call.iter().chain(&self.sounding).any(|x| eq_name(t.name(i), x));
             if t.name(i) == t.name(fi) || calling {
                 free[i] = true;
                 continue;
@@ -371,9 +375,12 @@ impl Agent {
     }
 
     /// Efficiency mode for every non-essential process except the foreground app (Normal and
-    /// up; Aggressive also trims their memory).
+    /// up).
     fn apply(&mut self) {
-        let trim = self.prefs.mode == prefs::Mode::Aggressive;
+        // never an explicit working-set trim: emptying many processes at once makes every core
+        // flush its TLB (game stutter), and they fault it all back in; low memory priority lets
+        // Windows take their RAM first, gradually, only when it needs it
+        let trim = false;
         // fresh in every mode: Passive's bloat check and the foreground record read it too
         if !self.refresh() {
             return;
@@ -619,12 +626,14 @@ impl Agent {
                 }
             }
         }
+        self.note_sound();
         self.apply();
         self.note_fg();
         self.note_cpu();
         self.ticks = self.ticks.wrapping_add(1);
-        // Aggressive and AI Workload look every sweep (15 s), the others every minute
-        if matches!(self.prefs.mode, prefs::Mode::Aggressive | prefs::Mode::Ai) || self.ticks % BLOAT_EVERY == 0 {
+        // AI Workload looks every sweep (15 s) for apps that start by themselves; the others
+        // every minute, so the scan never competes with a game for long
+        if self.prefs.mode == prefs::Mode::Ai || self.ticks % BLOAT_EVERY == 0 {
             self.check_bloat();
         }
     }
@@ -683,6 +692,26 @@ impl Agent {
             Some(e) => e.1 = at,
             None => self.fg_seen.push((name, at)),
         }
+    }
+
+    /// Which apps play sound now, by exe name (all of an app's processes run free, as the
+    /// app in front does: the sound may come from a helper).
+    fn note_sound(&mut self) {
+        let pids = crate::audio::playing_pids();
+        let t = &self.snap.t;
+        let mut names: Vec<String> = Vec::new();
+        for i in 0..t.procs.len() {
+            if pids.binary_search(&t.procs[i].pid).is_ok() {
+                let n = String::from_utf16_lossy(t.name(i)).to_ascii_lowercase();
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+        if names != self.sounding {
+            self.log.line(&format!("playing sound (never slowed): {}", if names.is_empty() { "none".into() } else { names.join(", ") }));
+        }
+        self.sounding = names;
     }
 
     /// Which exe names are busy on the CPU: over 5% of one core since the last sweep (a
@@ -1537,6 +1566,7 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
             pending_fg: 0,
             game_running: false,
             in_call: Vec::new(),
+            sounding: Vec::new(),
             normalized: Vec::new(),
             prefs,
             busy: false,
@@ -1565,6 +1595,7 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
         if a.prefs.igpu {
             a.igpu_pass();
         }
+        a.note_sound();
         a.apply();
         a.note_fg();
     });

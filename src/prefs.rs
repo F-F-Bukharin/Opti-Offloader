@@ -14,8 +14,7 @@ pub enum Mode {
     /// Kills all bloat unused 2 min, and keeps background apps in efficiency mode; the app in
     /// front runs free.
     Normal,
-    /// Normal, plus kills any app unused 5 min (Discord while you play) and bloat after 30 s;
-    /// background apps' memory is trimmed.
+    /// Normal, plus kills any app unused 5 min (Discord while you play) and bloat after 30 s.
     Aggressive,
     /// Kills every app except Windows, the AI apps and your "Never close" apps at once, then
     /// anything that starts by itself; apps you open by hand stay. Leaving it relaunches what
