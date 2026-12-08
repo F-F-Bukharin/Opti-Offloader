@@ -2446,6 +2446,9 @@ fn ai_cli(dry: bool, only: Option<&str>) -> Result<String, String> {
         let back = if prefs.relaunches(&cfg, &c.name, c.had_window) { "relaunch" } else { "stays closed" };
         s.push_str(&format!("  close  {:<32} {:>6} MB  window:{}  -> {back}\n", c.name, c.mb, c.had_window as u8));
     }
+    for n in &o.spared {
+        s.push_str(&format!("  spared: {n}\n"));
+    }
     for n in &o.left_open {
         s.push_str(&format!("  left running: {n}\n"));
     }

@@ -161,9 +161,12 @@ fn plan(cfg: &Config, prefs: &Prefs, me: u32, keep_games: bool, only: Option<&st
     // Git Bash / MSYS2 / Cygwin tools (tail, awk, grep...): their parent shell is often gone
     // (fork emulation), so the terminal rule below can't see them; they are command-line work
     let mut unix_tool = vec![false; n];
+    // [essential] install folders (Helium, whose exe name chrome.exe is shared with Chrome)
+    let mut kept_path = vec![false; n];
     for i in 0..n {
         if image_path(t.procs[i].pid, &mut path) {
             in_windows[i] = starts_ci(&path, &win);
+            kept_path[i] = cfg.essential_paths.iter().any(|x| contains(&path, x));
             packaged[i] = contains(&path, r"\windowsapps\");
             unix_tool[i] = [r"\git\usr\bin\", r"\git\mingw64\bin\", r"\msys64\", r"\cygwin"].iter().any(|d| contains(&path, d));
         }
@@ -181,6 +184,7 @@ fn plan(cfg: &Config, prefs: &Prefs, me: u32, keep_games: bool, only: Option<&st
         for _ in 0..16 {
             let name = String::from_utf16_lossy(t.name(k));
             if prefs.choice(cfg, &name) == Choice::NeverClose
+                || kept_path[k]
                 || (Config::listed(&cfg.protect, t.name(k)) && !in_windows[k])
                 || CONSOLE.iter().any(|s| eq_name(t.name(k), s))
             {

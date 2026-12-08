@@ -85,6 +85,9 @@ pub struct Config {
     /// AI Mode never closes these (fan control, overlays you rely on), besides Windows,
     /// [protect] and the AI apps.
     pub essential: Vec<Box<str>>,
+    /// [essential] lines holding a `\`: install-folder fragments, for apps whose exe name is
+    /// shared (Helium ships as chrome.exe, so the name alone would keep Google Chrome too).
+    pub essential_paths: Vec<Box<str>>,
     /// "Relaunch apps" brings these back after AI Mode closed them.
     pub relaunch: Vec<Box<str>>,
     /// ...and never these (bloat), even if they had a window open.
@@ -215,6 +218,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "offload" => c.offload.push(lower()),
             "keep-gpu" => c.keep_gpu.push(lower()),
             "launchers" => c.launchers.push(lower()),
+            "essential" if line.contains('\\') => c.essential_paths.push(lower()),
             "essential" => c.essential.push(lower()),
             "relaunch" => c.relaunch.push(lower()),
             "no-relaunch" => c.no_relaunch.push(lower()),
@@ -401,6 +405,9 @@ mod tests {
         assert!(c.relaunch.iter().any(|x| &**x == "wallpaper64.exe"));
         assert!(c.listens.iter().any(|x| &**x == "signalrgb.exe"));
         assert!(c.no_relaunch.iter().any(|x| &**x == "deadlock-mod-manager.exe"));
+        // Helium is kept by its folder: its exe is chrome.exe, and Google Chrome isn't kept
+        assert!(c.essential_paths.iter().any(|x| &**x == r"\imput\helium\application\"));
+        assert!(!Config::listed(&c.essential, &"chrome.exe".encode_utf16().collect::<Vec<u16>>()));
         // anti-cheat services are only ever stopped while no game runs, never bare
         for svc in ["vgc", "EasyAntiCheat", "EasyAntiCheat_EOS", "BEService", "FACEITService"] {
             let (_, cond) = c.ai_services.iter().find(|(n, _)| n.eq_ignore_ascii_case(svc)).expect(svc);

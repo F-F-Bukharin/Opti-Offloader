@@ -309,11 +309,13 @@ heroic.exe
 XboxPcApp.exe
 
 # Never closed by any mode (opti-loader): AI Workload closes every app except Windows,
-# [protect], the AI apps and these. Zen and Claude stay because closing them mid-task (a
-# page, an MCP server talking to the local model) costs more than the memory they free.
+# [protect], the AI apps and these. The browsers and Claude stay because closing them mid-task
+# (a page, an MCP server talking to the local model) costs more than the memory they free.
+# A line with a \ is part of an install folder, for an exe name other apps share.
 # Change per app in the Apps page; your choices live in %LOCALAPPDATA%\Kill-Optimizer\settings.txt.
 [essential]
 zen.exe
+\imput\Helium\Application\   # Helium: its exe is chrome.exe, so the name would keep Google Chrome too
 Claude.exe
 NZXT CAM.exe
 cam_helper.exe
