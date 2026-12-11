@@ -22,6 +22,7 @@ pub const WM_AIDONE: u32 = 0x8003;
 pub const WM_UICMD: u32 = 0x8004;
 pub const WM_REVIEWDONE: u32 = 0x8005;
 pub const WM_BLOATDONE: u32 = 0x8006;
+pub const WM_RELOADDONE: u32 = 0x8007;
 
 pub const CMD_MODE_PASSIVE: usize = 101;
 pub const CMD_MODE_NORMAL: usize = 102;

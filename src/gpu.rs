@@ -38,6 +38,7 @@ struct Guid(u32, u16, u16, [u8; 8]);
 const IID_IDXGI_FACTORY6: Guid = Guid(0xc1b6_694f, 0xff09, 0x44a9, [0xb0, 0x3c, 0x77, 0x90, 0x0a, 0x0a, 0x1d, 0x17]);
 const IID_IDXGI_ADAPTER1: Guid = Guid(0x2903_8f61, 0x3839, 0x4626, [0x91, 0xfd, 0x08, 0x68, 0x79, 0x01, 0x1a, 0x05]);
 const DXGI_GPU_PREFERENCE_MINIMUM_POWER: i32 = 1;
+const DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE: i32 = 2;
 const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
 // COM vtable slots. IDXGIFactory6: IUnknown 0-2, IDXGIObject 3-6, IDXGIFactory 7-11,
 // IDXGIFactory1 12-13, IDXGIFactory2 14-24, IDXGIFactory3 25, IDXGIFactory4 26-27,
@@ -75,6 +76,16 @@ pub fn pdh_name(l: Luid) -> String {
 /// The hardware adapter Windows ranks as minimum power (the iGPU on a desktop with one).
 /// LUIDs are assigned at boot, so read it fresh each session.
 pub fn low_power_luid() -> Option<Luid> {
+    adapter_desc(DXGI_GPU_PREFERENCE_MINIMUM_POWER).map(|d| (d.luid_high, d.luid_low))
+}
+
+/// Dedicated memory of the adapter Windows ranks as high performance (the discrete GPU).
+pub fn high_perf_total() -> Option<u64> {
+    adapter_desc(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).map(|d| d.dedicated_video as u64)
+}
+
+/// The first hardware adapter in Windows' ranking for `pref`.
+fn adapter_desc(pref: i32) -> Option<AdapterDesc1> {
     type Release = unsafe extern "system" fn(*mut c_void) -> u32;
     type EnumByPref = unsafe extern "system" fn(*mut c_void, u32, i32, *const Guid, *mut *mut c_void) -> i32;
     type GetDesc1 = unsafe extern "system" fn(*mut c_void, *mut AdapterDesc1) -> i32;
@@ -90,13 +101,13 @@ pub fn low_power_luid() -> Option<Luid> {
         let release_f: Release = transmute(*fvt.add(SLOT_RELEASE));
         let mut a: *mut c_void = null_mut();
         let mut out = None;
-        if enum_by_pref(f, 0, DXGI_GPU_PREFERENCE_MINIMUM_POWER, &IID_IDXGI_ADAPTER1, &mut a) >= 0 && !a.is_null() {
+        if enum_by_pref(f, 0, pref, &IID_IDXGI_ADAPTER1, &mut a) >= 0 && !a.is_null() {
             let avt = *(a as *const *const usize);
             let get_desc1: GetDesc1 = transmute(*avt.add(SLOT_GET_DESC1));
             let release_a: Release = transmute(*avt.add(SLOT_RELEASE));
             let mut d: AdapterDesc1 = zeroed();
             if get_desc1(a, &mut d) >= 0 && d.flags & DXGI_ADAPTER_FLAG_SOFTWARE == 0 {
-                out = Some((d.luid_high, d.luid_low));
+                out = Some(d);
             }
             release_a(a);
         }

@@ -20,7 +20,7 @@ use crate::offload::{self, Ensured};
 use crate::prefs::{self, Prefs};
 use crate::rules::{Classifier, Config, Mode, eq_name};
 use crate::sys::{self, Snapshot, dos_path, image_path, wide};
-use crate::{aimode, detect, gpu, pick_session, ui};
+use crate::{aimode, detect, gpu, pick_session, reload, ui};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::io::Write;
@@ -270,6 +270,8 @@ struct Agent {
     pref_failed: Vec<String>,
     /// Last dGPU evacuation (AI Workload / Aggressive); None = due now.
     evac_at: Option<Instant>,
+    /// AI Workload finished closing: reload the idle local model once the GPU is cleared.
+    reload_pending: bool,
     /// The shell was restarted onto the iGPU in this mode already.
     shell_done: bool,
     /// Aggressive: which [ai-services] conditions held at the last sync, and a change seen
@@ -1082,6 +1084,19 @@ impl Agent {
         if heavy(self.prefs.mode) && !self.busy && self.evac_at.is_none_or(|t| t.elapsed() >= EVAC_EVERY) {
             self.evacuate();
         }
+        if self.reload_pending && !self.busy && self.prefs.mode == prefs::Mode::Ai {
+            self.reload_pending = false;
+            let hwnd = self.hwnd;
+            std::thread::spawn(move || {
+                // the evacuation just ran: give Windows a moment to hand the memory back
+                std::thread::sleep(Duration::from_secs(5));
+                let b = Box::into_raw(Box::new(reload::run()));
+                if unsafe { PostMessageW(hwnd, ui::WM_RELOADDONE, 0, b as isize) } == 0 {
+                    // SAFETY: the message was not posted, so we still own the box.
+                    drop(unsafe { Box::from_raw(b) });
+                }
+            });
+        }
         if !self.busy {
             self.watch_services();
         }
@@ -1527,8 +1542,18 @@ impl Agent {
         self.refresh_ui();
     }
 
+    /// The model-reload worker's result: logged, and added to the summary when it reloaded.
+    fn finish_reload(&mut self, (reloaded, line): (bool, String)) {
+        self.log.line(&line);
+        if reloaded && self.prefs.mode == prefs::Mode::Ai {
+            self.summary.push_str(" Reloaded your model to use the freed GPU memory.");
+            self.refresh_ui();
+        }
+    }
+
     /// Relaunches what AI Workload closed and you want back (by each app's choice).
     fn leave_ai(&mut self) {
+        self.reload_pending = false;
         let (started, stayed, failed) = aimode::relaunch(&self.cfg, &self.prefs);
         // just relaunched by us: never restarted again as a "new" app
         self.igpu_tried.extend(started.iter().map(|n| n.to_ascii_lowercase()));
@@ -1564,6 +1589,7 @@ impl Agent {
                     self.log.line(&format!("AI Workload failed on: {}", o.failed.join(", ")));
                 }
                 self.left_open = o.left_open;
+                self.reload_pending = true;
             }
             Err(e) => {
                 // nothing (or only part) happened: back to where we were
@@ -2005,6 +2031,14 @@ unsafe extern "system" fn wnd_proc(h: isize, msg: u32, w: usize, l: isize) -> is
             }
             0
         }
+        ui::WM_RELOADDONE => {
+            // SAFETY: as above, for the model-reload worker's result.
+            let p = l as *mut (bool, String);
+            if !with_agent_ok(|a| a.finish_reload(*unsafe { Box::from_raw(p) })) {
+                unsafe { PostMessageW(h, msg, w, l) };
+            }
+            0
+        }
         ui::WM_BLOATDONE => {
             // SAFETY: as above, for the idle-bloat worker's result.
             let p = l as *mut Result<aimode::Outcome, String>;
@@ -2237,6 +2271,7 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
             igpu_tried: Vec::new(),
             pref_failed: Vec::new(),
             evac_at: None,
+            reload_pending: false,
             shell_done: false,
             svc_sig: None,
             svc_pending: None,
@@ -2429,6 +2464,7 @@ opti-loader --open     open the running agent's flyout
 opti-loader --ai-dry-run  list what AI Workload would close (ai-dry-run.txt)
 opti-loader --ai-test <exe>  AI Workload limited to one app, e.g. notepad.exe (testing)
 opti-loader --relaunch   relaunch what AI Workload closed
+opti-loader --reload-model  reload the idle local model if enough GPU memory is free to gain
 opti-loader --mcp        MCP server over stdio (Claude's app review uses it)
 opti-loader --review-dry-run  run Claude's app review without applying it (review-dry-run.txt)
 add --quiet to skip the message box";
@@ -2517,6 +2553,11 @@ pub fn main(mut args: Vec<String>) -> i32 {
             },
             true,
         ),
+        Some("--reload-model") => {
+            let line = reload::run().1;
+            Log::open().line(&line);
+            (Ok(line), true)
+        }
         Some("--relaunch") => {
             let mut a = Vec::new();
             let r = crate::load_config(&mut a).map(|(cfg, _)| {

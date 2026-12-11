@@ -13,6 +13,7 @@ pub mod json;
 pub mod mcp;
 pub mod offload;
 pub mod prefs;
+pub mod reload;
 pub mod rules;
 pub mod sys;
 pub mod ui;
