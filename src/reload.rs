@@ -12,6 +12,7 @@ use crate::sys::Snapshot;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -80,12 +81,45 @@ fn loaded(ps: &str) -> Result<Vec<Loaded>, String> {
         .collect())
 }
 
+/// Bumped on every mode change, so a reload scheduled for one AI Workload entry doesn't run
+/// after you left it (or in the next entry).
+pub static EPOCH: AtomicU32 = AtomicU32::new(0);
+/// One reload at a time.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Worth a reload only if cleanup gave back this much discrete-GPU memory: a model that was
+/// already fully on the GPU gains nothing, and a reload costs its prompt cache.
+const GAIN: u64 = 256 << 20;
+
+fn is_loaded(exe: &str, id: &str) -> Option<bool> {
+    lms(exe, &["ps", "--json"], 30).and_then(|o| loaded(&o)).ok().map(|m| m.iter().any(|x| x.id == id))
+}
+
 /// Reloads the loaded LLMs if enough GPU memory is free to gain from it and none is busy.
+/// `vram_before`: the discrete GPU's used memory before AI Workload cleaned up; with it, the
+/// reload also needs the cleanup to have freed `GAIN`. `epoch`: `EPOCH` when it was scheduled.
 /// Returns whether it reloaded, and a sentence for the log.
-pub fn run() -> (bool, String) {
+pub fn run(vram_before: Option<u64>, epoch: Option<u32>) -> (bool, String) {
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return (false, "model reload skipped: one is already running".into());
+    }
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            RUNNING.store(false, Ordering::Release);
+        }
+    }
+    let _done = Done;
+    if epoch.is_some_and(|e| e != EPOCH.load(Ordering::Acquire)) {
+        return (false, "model reload skipped: you left AI Workload".into());
+    }
     let mut snap = Snapshot::new();
     if snap.refresh().is_err() || !crate::aimode::running(&snap.t, "llama-server.exe", "") {
         return (false, "model reload: no local model loaded".into());
+    }
+    // a llama-server of its own (no Bionic / LM Studio) isn't lms's to manage, and lms without
+    // the app running starts a headless one
+    if !crate::aimode::running(&snap.t, "Bionic.exe", "") && !crate::aimode::running(&snap.t, "LM Studio.exe", "") {
+        return (false, "model reload skipped: Bionic / LM Studio isn't running".into());
     }
     let (Some(total), Ok(v)) = (crate::gpu::high_perf_total(), crate::gpu::read()) else {
         return (false, "model reload: GPU memory unreadable".into());
@@ -93,6 +127,12 @@ pub fn run() -> (bool, String) {
     let free = total.saturating_sub(v.adapter_used);
     if free < WORTH {
         return (false, format!("model reload skipped: {} MB of GPU memory free, too little to gain", mb(free)));
+    }
+    if let Some(before) = vram_before {
+        let gained = before.saturating_sub(v.adapter_used);
+        if gained < GAIN {
+            return (false, format!("model reload skipped: cleanup freed only {} MB of GPU memory", mb(gained)));
+        }
     }
     let exe = std::env::var("USERPROFILE").map(|h| format!(r"{h}\.lmstudio\bin\lms.exe")).unwrap_or_default();
     if !std::path::Path::new(&exe).is_file() {
@@ -113,7 +153,10 @@ pub fn run() -> (bool, String) {
             continue;
         }
         if let Err(e) = lms(&exe, &["unload", &m.id], 60) {
-            return (false, format!("model reload: {e}"));
+            // a timed-out unload may still have happened: only stop if the model is still there
+            if is_loaded(&exe, &m.id) != Some(false) {
+                return (!names.is_empty(), format!("model reload: {e}; {} stays loaded as it was", m.name));
+            }
         }
         // Same identifier and slots, so clients and chats keep working. Never --context-length:
         // it turns llama.cpp's fit off and the model loads with 0 GPU layers (seen 2026-12-11);
@@ -121,8 +164,8 @@ pub fn run() -> (bool, String) {
         let par = m.parallel.max(1).to_string();
         let args = ["load", m.key.as_str(), "-y", "--identifier", m.id.as_str(), "--parallel", par.as_str()];
         if let Err(e) = lms(&exe, &args, 300) {
-            // never leave the model unloaded: one plain retry with its saved settings
-            if lms(&exe, &["load", &m.key, "-y", "--identifier", &m.id], 300).is_err() {
+            // a load that timed out can still finish in the app: check before loading again
+            if is_loaded(&exe, &m.id) != Some(true) && lms(&exe, &["load", &m.key, "-y", "--identifier", &m.id], 300).is_err() && is_loaded(&exe, &m.id) != Some(true) {
                 return (!names.is_empty(), format!("model reload: {} didn't load again ({e}); load it in Bionic", m.name));
             }
         }

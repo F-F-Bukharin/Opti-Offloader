@@ -272,6 +272,8 @@ struct Agent {
     evac_at: Option<Instant>,
     /// AI Workload finished closing: reload the idle local model once the GPU is cleared.
     reload_pending: bool,
+    /// The discrete GPU's used memory when AI Workload started, before it closed anything.
+    vram_before_ai: Option<u64>,
     /// The shell was restarted onto the iGPU in this mode already.
     shell_done: bool,
     /// Aggressive: which [ai-services] conditions held at the last sync, and a change seen
@@ -1086,11 +1088,12 @@ impl Agent {
         }
         if self.reload_pending && !self.busy && self.prefs.mode == prefs::Mode::Ai {
             self.reload_pending = false;
-            let hwnd = self.hwnd;
+            let (hwnd, before) = (self.hwnd, self.vram_before_ai);
+            let epoch = reload::EPOCH.load(std::sync::atomic::Ordering::Acquire);
             std::thread::spawn(move || {
                 // the evacuation just ran: give Windows a moment to hand the memory back
                 std::thread::sleep(Duration::from_secs(5));
-                let b = Box::into_raw(Box::new(reload::run()));
+                let b = Box::into_raw(Box::new(reload::run(before, Some(epoch))));
                 if unsafe { PostMessageW(hwnd, ui::WM_RELOADDONE, 0, b as isize) } == 0 {
                     // SAFETY: the message was not posted, so we still own the box.
                     drop(unsafe { Box::from_raw(b) });
@@ -1498,6 +1501,7 @@ impl Agent {
         }
         let was = self.prefs.mode;
         self.ai_started = None;
+        reload::EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.task_missing = false; // a mode change tries the elevated task once more
         // entering AI Workload or Aggressive from a light mode clears the discrete GPU from
         // scratch; moving between the two keeps what was already tried (no second restarts)
@@ -1513,6 +1517,7 @@ impl Agent {
             self.summary.clear();
         }
         if m == prefs::Mode::Ai {
+            self.vram_before_ai = gpu::read().ok().map(|v| v.adapter_used);
             self.before_ai = was;
             self.prefs.mode = m;
             self.ai_started = Some(Instant::now());
@@ -2272,6 +2277,7 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
             pref_failed: Vec::new(),
             evac_at: None,
             reload_pending: false,
+            vram_before_ai: None,
             shell_done: false,
             svc_sig: None,
             svc_pending: None,
@@ -2554,7 +2560,7 @@ pub fn main(mut args: Vec<String>) -> i32 {
             true,
         ),
         Some("--reload-model") => {
-            let line = reload::run().1;
+            let line = reload::run(None, None).1;
             Log::open().line(&line);
             (Ok(line), true)
         }
