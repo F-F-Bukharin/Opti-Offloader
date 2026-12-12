@@ -208,10 +208,13 @@ voicemeeter8x64.exe
 Bionic.exe
 LM Studio.exe
 llama-server.exe
+sd-server.exe
 
 # Also protected, with everything they started, during an AI session (they don't start one).
 [ai-protect]
 claude.exe
+# kit --images: the local server behind Bionic's Images page (starts sd-server on demand)
+kit.exe
 
 # A running exe whose path contains one of these is a game (it, its children and its launcher are protected).
 [game-paths]
@@ -292,6 +295,7 @@ UnrealEditor.exe
 Bionic.exe
 LM Studio.exe
 llama-server.exe
+sd-server.exe
 
 # Game launchers. The agent never puts them in efficiency mode: a game started by a slowed
 # launcher would inherit its below-normal priority for its whole session.
