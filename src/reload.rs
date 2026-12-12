@@ -23,22 +23,55 @@ fn mb(b: u64) -> u64 {
     b >> 20
 }
 
+/// How much of lms's stderr is kept (its tail) to say why a command failed.
+const ERR_KEEP: usize = 4096;
+
+/// The last non-empty line of lms's stderr; progress bars redraw with `\r`, so that splits too.
+fn last_line(err: &str) -> &str {
+    err.rsplit(['\n', '\r']).map(str::trim).find(|l| !l.is_empty()).unwrap_or("")
+}
+
+/// `lms <cmd> failed`, plus the last line it printed on stderr when it printed any.
+fn failed(cmd: &str, err: &str) -> String {
+    match last_line(err) {
+        "" => format!("lms {cmd} failed"),
+        l => format!("lms {cmd} failed: {l}"),
+    }
+}
+
+/// Whether the mode changed since `epoch` was read (`None`: not scheduled by a mode, never stale).
+fn left(epoch: Option<u32>, now: u32) -> bool {
+    epoch.is_some_and(|e| e != now)
+}
+
 /// Runs lms hidden; gives up (killing it) after `secs`. Returns stdout.
 fn lms(exe: &str, args: &[&str], secs: u64) -> Result<String, String> {
     let mut child = Command::new(exe)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("lms: {e}"))?;
-    // read on a thread: a full pipe would otherwise block lms and the wait below
+    // read on threads: a full pipe would otherwise block lms and the wait below
     let mut out = child.stdout.take().ok_or("lms: no stdout")?;
+    let mut err = child.stderr.take().ok_or("lms: no stderr")?;
     let reader = std::thread::spawn(move || {
         let mut s = String::new();
         let _ = out.read_to_string(&mut s);
         s
+    });
+    // keeps only the last ERR_KEEP bytes, still reading to the end so lms never blocks
+    let err_reader = std::thread::spawn(move || {
+        let (mut tail, mut chunk) = (Vec::with_capacity(ERR_KEEP + 1024), [0u8; 1024]);
+        while let Ok(n @ 1..) = err.read(&mut chunk) {
+            tail.extend_from_slice(&chunk[..n]);
+            if tail.len() > ERR_KEEP {
+                tail.drain(..tail.len() - ERR_KEEP);
+            }
+        }
+        String::from_utf8_lossy(&tail).into_owned()
     });
     let start = Instant::now();
     let status = loop {
@@ -53,7 +86,8 @@ fn lms(exe: &str, args: &[&str], secs: u64) -> Result<String, String> {
         std::thread::sleep(Duration::from_millis(200));
     };
     let text = reader.join().unwrap_or_default();
-    if status.success() { Ok(text) } else { Err(format!("lms {} failed", args.first().unwrap_or(&""))) }
+    let err = err_reader.join().unwrap_or_default();
+    if status.success() { Ok(text) } else { Err(failed(args.first().unwrap_or(&""), &err)) }
 }
 
 struct Loaded {
@@ -109,12 +143,17 @@ pub fn run(vram_before: Option<u64>, epoch: Option<u32>) -> (bool, String) {
         }
     }
     let _done = Done;
-    if epoch.is_some_and(|e| e != EPOCH.load(Ordering::Acquire)) {
+    let gone = || left(epoch, EPOCH.load(Ordering::Acquire));
+    if gone() {
         return (false, "model reload skipped: you left AI Workload".into());
     }
     let mut snap = Snapshot::new();
     if snap.refresh().is_err() || !crate::aimode::running(&snap.t, "llama-server.exe", "") {
         return (false, "model reload: no local model loaded".into());
+    }
+    // the image generator holds the GPU on purpose: loading the model on top of it would fight it
+    if crate::aimode::running(&snap.t, "sd-server.exe", "") {
+        return (false, "model reload skipped: sd-server is running".into());
     }
     // a llama-server of its own (no Bionic / LM Studio) isn't lms's to manage, and lms without
     // the app running starts a headless one
@@ -152,6 +191,10 @@ pub fn run(vram_before: Option<u64>, epoch: Option<u32>) -> (bool, String) {
         if m.key.is_empty() || m.id.is_empty() {
             continue;
         }
+        // lms ps and the earlier loads took a while: stop before taking this model off the GPU
+        if gone() {
+            return (!names.is_empty(), "model reload stopped: you left AI Workload".into());
+        }
         if let Err(e) = lms(&exe, &["unload", &m.id], 60) {
             // a timed-out unload may still have happened: only stop if the model is still there
             if is_loaded(&exe, &m.id) != Some(false) {
@@ -164,9 +207,15 @@ pub fn run(vram_before: Option<u64>, epoch: Option<u32>) -> (bool, String) {
         let par = m.parallel.max(1).to_string();
         let args = ["load", m.key.as_str(), "-y", "--identifier", m.id.as_str(), "--parallel", par.as_str()];
         if let Err(e) = lms(&exe, &args, 300) {
-            // a load that timed out can still finish in the app: check before loading again
-            if is_loaded(&exe, &m.id) != Some(true) && lms(&exe, &["load", &m.key, "-y", "--identifier", &m.id], 300).is_err() && is_loaded(&exe, &m.id) != Some(true) {
-                return (!names.is_empty(), format!("model reload: {} didn't load again ({e}); load it in Bionic", m.name));
+            // a load that timed out can still finish in the app: check before loading again.
+            // Only this retry looks at `gone()`: the first load above must run, the model is unloaded by now.
+            if is_loaded(&exe, &m.id) != Some(true) {
+                if gone() {
+                    return (!names.is_empty(), format!("model reload: {} didn't load again ({e}) and you left AI Workload; load it in Bionic", m.name));
+                }
+                if lms(&exe, &["load", &m.key, "-y", "--identifier", &m.id], 300).is_err() && is_loaded(&exe, &m.id) != Some(true) {
+                    return (!names.is_empty(), format!("model reload: {} didn't load again ({e}); load it in Bionic", m.name));
+                }
             }
         }
         names.push(m.name.clone());
@@ -189,5 +238,28 @@ mod tests {
         assert_eq!((m[0].key.as_str(), m[0].parallel, m[0].idle), ("local/qwen-4-optimal", 4, true));
         let busy = ps.replace(r#""status":"idle","queued":0},"#, r#""status":"generating","queued":1},"#);
         assert!(!super::loaded(&busy).unwrap()[0].idle);
+    }
+
+    #[test]
+    fn leaving_the_mode_stops_a_scheduled_reload() {
+        assert!(!super::left(None, 7), "a manual reload has no epoch");
+        assert!(!super::left(Some(3), 3));
+        assert!(super::left(Some(3), 4));
+    }
+
+    #[test]
+    fn failure_text_has_the_last_stderr_line() {
+        assert_eq!(super::last_line("Loading 10%\rLoading 90%\rError: model not found\r\n\n"), "Error: model not found");
+        assert_eq!(super::last_line("first\n  second line  \n"), "second line");
+        assert_eq!(super::last_line(" \n\r\n"), "");
+        assert_eq!(super::failed("load", "x\nError: no such model\n"), "lms load failed: Error: no such model");
+        assert_eq!(super::failed("unload", ""), "lms unload failed");
+    }
+
+    #[test]
+    fn keeps_stderr_of_a_failed_command() {
+        // cmd stands in for lms: `dir` of a missing folder fails and says why on stderr
+        let e = super::lms("cmd", &["/c", "dir", r"C:\no-such-folder-opti-loader"], 20).unwrap_err();
+        assert!(e.starts_with("lms /c failed: ") && e.len() > "lms /c failed: ".len(), "{e}");
     }
 }
