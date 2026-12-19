@@ -157,6 +157,48 @@ pub fn bluetooth_pids() -> Vec<u32> {
     pids
 }
 
+/// One reading of every audio stream, for a caller that needs both who is audible and who is
+/// on a Bluetooth device (the agent's tick): one walk of the render endpoints and one of the
+/// capture endpoints (Bluetooth only), where `playing_pids`,
+/// `bluetooth_pids` and `session_peaks` each walk on their own.
+pub struct Pass {
+    /// (pid, peak level 0..1) of every active session on every active render endpoint, unsorted
+    /// (what `session_peaks` returns).
+    pub peaks: Vec<(u32, f32)>,
+    /// Sorted, unique pids with an active stream on a Bluetooth endpoint (what `bluetooth_pids`
+    /// returns): the render walk's Bluetooth streams plus every Bluetooth capture stream.
+    pub bluetooth: Vec<u32>,
+}
+
+impl Pass {
+    /// Sorted, unique pids above silence (what `playing_pids` returns).
+    pub fn playing(&self) -> Vec<u32> {
+        let mut pids: Vec<u32> = self.peaks.iter().filter(|s| s.1 > AUDIBLE).map(|s| s.0).collect();
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+}
+
+/// Reads every audio stream once. See `Pass`.
+pub fn pass() -> Pass {
+    let mut peaks: Vec<(u32, f32)> = Vec::new();
+    let mut bt: Vec<(u32, f32)> = Vec::new();
+    with_com(|| {
+        // SAFETY: inside with_com's apartment; every interface is a dropped Com.
+        unsafe {
+            // Capture is always walked (review 2026-12-12): a Bluetooth headset whose output
+            // endpoint is disabled still holds its microphone, and an app on it must stay spared.
+            let _ = collect_render(&mut peaks, &mut bt);
+            collect_flow(E_CAPTURE, true, &mut bt);
+        }
+    });
+    let mut bluetooth: Vec<u32> = bt.into_iter().map(|s| s.0).collect();
+    bluetooth.sort_unstable();
+    bluetooth.dedup();
+    Pass { peaks, bluetooth }
+}
+
 /// (pid, peak level 0..1) of every active session on every active render endpoint, unsorted.
 pub fn session_peaks() -> Vec<(u32, f32)> {
     let mut out = Vec::new();
@@ -170,6 +212,7 @@ pub fn session_peaks() -> Vec<(u32, f32)> {
 /// Runs `f` with COM initialised on this thread (multithreaded), undone afterwards when this
 /// call did it; does nothing if COM can't be set up.
 fn with_com(f: impl FnOnce()) {
+    let _s = crate::trace::span(crate::trace::Stage::Audio);
     // Keep the MTA alive for the life of the process (never decremented). Without it, each
     // call's CoUninitialize tears the apartment down and reloads the audio DLLs next time:
     // measured 7.6 ms/call and ~2 KB of private memory lost per call (1200 calls), against
@@ -218,6 +261,37 @@ unsafe fn collect_flow(flow: i32, bt_only: bool, out: &mut Vec<(u32, f32)>) -> O
         }
     }
     Some(())
+}
+
+/// `collect_flow` of the render endpoints for `pass`: every active session goes to `all`, and
+/// those on a Bluetooth endpoint to `bt` too. Some(true) when a Bluetooth endpoint exists.
+unsafe fn collect_render(all: &mut Vec<(u32, f32)>, bt: &mut Vec<(u32, f32)>) -> Option<bool> {
+    // SAFETY: each call goes through the vtable slot of the interface it was obtained as.
+    unsafe {
+        let enumerator = Com::from_call(|pp| {
+            CoCreateInstance(&CLSID_MM_DEVICE_ENUMERATOR, null_mut(), CLSCTX_ALL, &IID_IMM_DEVICE_ENUMERATOR, pp)
+        })?;
+        let enum_endpoints: EnumAudioEndpoints = transmute(enumerator.slot(SLOT_ENUM_AUDIO_ENDPOINTS));
+        let devices = Com::from_call(|pp| enum_endpoints(enumerator.0, E_RENDER, DEVICE_STATE_ACTIVE, pp))?;
+        let get_count: DevicesGetCount = transmute(devices.slot(SLOT_DEVICES_GET_COUNT));
+        let mut n = 0u32;
+        if get_count(devices.0, &mut n) < 0 {
+            return None;
+        }
+        let item: DevicesItem = transmute(devices.slot(SLOT_DEVICES_ITEM));
+        let mut any_bt = false;
+        for i in 0..n {
+            if let Some(device) = Com::from_call(|pp| item(devices.0, i, pp)) {
+                let from = all.len();
+                add_playing(&device, all);
+                if is_bluetooth(&device) {
+                    any_bt = true;
+                    bt.extend_from_slice(&all[from..]);
+                }
+            }
+        }
+        Some(any_bt)
+    }
 }
 
 /// Whether an endpoint is a Bluetooth device: its enumerator is BTHENUM, BTHHFENUM (hands-free)
@@ -292,6 +366,25 @@ mod tests {
 
     fn sorted_unique(v: &[u32]) -> bool {
         v.windows(2).all(|w| w[0] < w[1]) && !v.contains(&0)
+    }
+
+    #[test]
+    fn a_pass_answers_what_playing_pids_does() {
+        let p = Pass { peaks: vec![(9, 0.5), (3, 0.0), (9, 0.2), (7, 0.011), (5, 0.01)], bluetooth: vec![] };
+        // above silence only (0.01 itself is not), sorted, once each
+        assert_eq!(p.playing(), vec![7, 9]);
+        assert!(Pass { peaks: vec![], bluetooth: vec![] }.playing().is_empty());
+    }
+
+    /// Live: one merged reading doesn't panic and comes back sorted, unique and without pid 0.
+    #[test]
+    fn one_pass_is_sorted_and_unique() {
+        for _ in 0..2 {
+            let p = pass();
+            assert!(sorted_unique(&p.playing()), "{:?}", p.playing());
+            assert!(sorted_unique(&p.bluetooth), "{:?}", p.bluetooth);
+            assert!(p.peaks.iter().all(|s| s.0 != 0));
+        }
     }
 
     /// Live: two reads in a row don't panic and come back sorted, unique and without pid 0

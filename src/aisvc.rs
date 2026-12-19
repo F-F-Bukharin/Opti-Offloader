@@ -72,6 +72,7 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
     fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> isize;
     fn CloseHandle(h: isize) -> i32;
+    fn TerminateProcess(h: isize, code: u32) -> i32;
 }
 
 const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
@@ -240,18 +241,27 @@ fn controller_connected() -> bool {
 pub fn context(cfg: &Config) -> Result<Ctx, String> {
     let mut snap = Snapshot::new();
     snap.refresh().map_err(|e| format!("process list: {e}"))?;
-    let mut c = Ctx { games: Vec::new(), running: Vec::new(), controller: controller_connected(), store_game: false };
     let mut path = Vec::new();
     let det = crate::detect(cfg, &snap, &mut path);
-    for &g in &det.games {
-        if crate::sys::image_path(snap.t.procs[g].pid, &mut path) {
-            c.games.push(String::from_utf16_lossy(&path).to_ascii_lowercase());
+    context_from(cfg, &snap, &det.games, &det.facts, &mut path)
+}
+
+/// `context` over a snapshot the caller already has: `games` are the indices of its game
+/// processes (`Detected::games`), `facts` the path facts of its processes (`Detected::facts`,
+/// empty when they weren't read: every path is then read here).
+pub fn context_from(
+    cfg: &Config, snap: &Snapshot, games: &[usize], facts: &[crate::tick::PathFacts], path: &mut Vec<u16>,
+) -> Result<Ctx, String> {
+    let mut c = Ctx { games: Vec::new(), running: Vec::new(), controller: controller_connected(), store_game: false };
+    for &g in games {
+        if crate::sys::image_path(snap.t.procs[g].pid, path) {
+            c.games.push(String::from_utf16_lossy(path).to_ascii_lowercase());
         }
     }
     c.running = (0..snap.t.procs.len()).map(|i| String::from_utf16_lossy(snap.t.name(i)).to_ascii_lowercase()).collect();
     // only the `xbox` condition looks at it, and it walks every process
     if cfg.ai_services.iter().any(|(_, k)| k.as_deref().is_some_and(|k| k.split('|').any(|o| o == "xbox"))) {
-        c.store_game = store_game_running(&snap, &mut path);
+        c.store_game = store_game_running(snap, facts, path);
     }
     Ok(c)
 }
@@ -261,10 +271,14 @@ pub fn context(cfg: &Config) -> Result<Ctx, String> {
 /// it); other Store apps don't. True when a running process's package has one. Paths come by
 /// pid from the kernel (NT paths, no handle on the process); the file test goes through
 /// \\?\GLOBALROOT, which opens an NT path as it is.
-fn store_game_running(snap: &Snapshot, path: &mut Vec<u16>) -> bool {
+fn store_game_running(snap: &Snapshot, facts: &[crate::tick::PathFacts], path: &mut Vec<u16>) -> bool {
     const APPS: &str = r"\windowsapps\";
     let mut no: Vec<String> = Vec::new(); // packages already checked without one
-    for p in snap.t.procs.iter().filter(|p| p.pid > 4) {
+    for (i, p) in snap.t.procs.iter().enumerate().filter(|(_, p)| p.pid > 4) {
+        // the path facts already say it isn't under \windowsapps\: nothing to read or test
+        if facts.get(i).is_some_and(|f| !f.packaged) {
+            continue;
+        }
         if !crate::sys::image_path(p.pid, path) {
             continue;
         }
@@ -623,7 +637,89 @@ fn agent_running() -> bool {
     true
 }
 
-/// What the task does: brings the services in line with the mode the agent is running.
+/// Dedicated VRAM on the discrete GPU above which `dwm.exe` is considered leaked and
+/// worth flushing when entering AI Workload (healthy 3-monitor desktop sits around 300-700 MB;
+/// multi-hour leaks reach 2.5-3.5 GB and push local LLMs into PCIe shared memory).
+pub const DWM_FLUSH_THRESHOLD: u64 = 1200 << 20;
+
+/// Whether AI Workload should restart `dwm.exe` to reclaim leaked discrete VRAM.
+/// Never flushes while a game is running unless `force` is set.
+pub fn dwm_should_flush(dwm_dgpu_bytes: u64, game_running: bool, force: bool) -> bool {
+    if game_running && !force {
+        return false;
+    }
+    force || dwm_dgpu_bytes >= DWM_FLUSH_THRESHOLD
+}
+
+/// Restarts `dwm.exe` when its dedicated VRAM on the discrete GPU exceeds `DWM_FLUSH_THRESHOLD`
+/// (or always when `force` is true). Windows (`winlogon.exe`) respawns DWM automatically within
+/// ~0.5 s without closing any user apps. Needs admin (runs inside the elevated AI services task).
+pub fn flush_dwm(force: bool) -> Result<Vec<String>, String> {
+    let mut snap = Snapshot::new();
+    snap.refresh().map_err(|e| format!("dwm flush process list: {e}"))?;
+    let v = match crate::gpu::read() {
+        Ok(v) => v,
+        Err(e) if !force => return Ok(vec![format!("dwm check skipped ({e})")]),
+        Err(_) => crate::gpu::Vram { adapter: String::new(), adapter_used: 0, per_pid: Vec::new(), elsewhere: Vec::new() },
+    };
+    let mut targets: Vec<(u32, i64, u64)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for (i, p) in snap.t.procs.iter().enumerate() {
+        if crate::rules::eq_name(snap.t.name(i), "dwm.exe") {
+            let used = v.of(p.pid);
+            total_bytes += used;
+            if force || used > 0 {
+                targets.push((p.pid, p.create, used));
+            }
+        }
+    }
+    if !dwm_should_flush(total_bytes, false, force) || targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let before_mb = total_bytes >> 20;
+    let mut killed = 0usize;
+    let mut denied = false;
+    for (pid, create, _) in targets {
+        match crate::act::open(pid, create, 0x0001) {
+            Ok(h) => {
+                if unsafe { TerminateProcess(h.0, 1) } != 0 {
+                    killed += 1;
+                }
+            }
+            Err(crate::act::OpenErr::Denied) => denied = true,
+            Err(_) => {}
+        }
+    }
+    if killed == 0 {
+        return Ok(vec![if denied {
+            format!("dwm.exe holds {before_mb} MB on the discrete GPU, needs admin to flush (run `kill-optimizer ai-services install` as admin)")
+        } else {
+            format!("dwm.exe holds {before_mb} MB on the discrete GPU, could not restart it")
+        }]);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1800));
+    let after_mb = (|| -> Option<u64> {
+        let mut s2 = Snapshot::new();
+        s2.refresh().ok()?;
+        let v2 = crate::gpu::read().ok()?;
+        let bytes: u64 = (0..s2.t.procs.len())
+            .filter(|&i| crate::rules::eq_name(s2.t.name(i), "dwm.exe"))
+            .map(|i| v2.of(s2.t.procs[i].pid))
+            .sum();
+        Some(bytes >> 20)
+    })();
+    let line = match after_mb {
+        Some(after) => format!(
+            "flushed dwm.exe VRAM ({before_mb} MB -> {after} MB, freed {} MB)",
+            before_mb.saturating_sub(after)
+        ),
+        None => format!("flushed dwm.exe VRAM (was {before_mb} MB)"),
+    };
+    Ok(vec![line])
+}
+
+/// What the task does: brings the services in line with the mode the agent is running, and
+/// flushes leaked `dwm.exe` VRAM when entering AI Workload with no game running.
 pub fn sync(cfg: &Config) -> Result<Vec<String>, String> {
     let mode = if agent_running() { live_mode() } else { Mode::Normal };
     match mode {
@@ -631,7 +727,14 @@ pub fn sync(cfg: &Config) -> Result<Vec<String>, String> {
             // no look at the games, no change: guessing "no game" would stop the anti-cheat
             // under a game that is running
             let ctx = context(cfg)?;
-            stop_plan(cfg, Plan::Ai(&ctx))
+            let mut r = stop_plan(cfg, Plan::Ai(&ctx))?;
+            if ctx.games.is_empty() {
+                match flush_dwm(false) {
+                    Ok(lines) => r.extend(lines),
+                    Err(e) => r.push(format!("dwm flush: {e}")),
+                }
+            }
+            Ok(r)
         }
         Mode::Aggressive => {
             // no look at the games, no change: guessing "no game" would stop what a game needs
@@ -869,6 +972,15 @@ mod tests {
         let mut other = ctx();
         other.running.push("riotclientservices.exe".into());
         assert_eq!(targets(&c, Plan::Ai(&other)), everything);
+    }
+
+    #[test]
+    fn dwm_flush_threshold_respects_games_and_force() {
+        assert!(!dwm_should_flush(678 << 20, false, false)); // healthy 3-monitor desktop
+        assert!(dwm_should_flush(1200 << 20, false, false)); // at threshold
+        assert!(dwm_should_flush(3404 << 20, false, false)); // leaked
+        assert!(!dwm_should_flush(3404 << 20, true, false)); // never flicker under a live game
+        assert!(dwm_should_flush(500 << 20, true, true));    // explicit --force overrides both
     }
 
     #[test]

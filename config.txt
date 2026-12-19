@@ -176,6 +176,9 @@ ShellHost.exe
 LockApp.exe
 ApplicationFrameHost.exe
 # input hooks: a starved low-level hook delays every key and click
+gameoverlayui64.exe
+gameoverlayui.exe
+taskhostw.exe
 AutoHotkey.exe
 AutoHotkey64.exe
 AutoHotkeyU64.exe
@@ -250,11 +253,13 @@ Discord.exe
 CurseForge.exe
 Hydra.exe
 noswitch zen.exe
+noswitch stremio-shell-ng.exe
 qt RadeonSoftware.exe
 # SignalRgb.exe: its Qt Quick view picks its own adapter; the switch didn't move it (19 MB)
 
 # `kill-optimizer offload` moves these to the iGPU (applies at each app's next launch).
-# Never list games or local-AI apps (Bionic/LM Studio): they get the discrete GPU, always.
+# Never list games or CUDA inference engines (llama-server/sd-server): they get the discrete GPU, always.
+# Bionic.exe and LM Studio.exe are Electron UI shells (~200 MB); their inference runs in llama-server.exe.
 # Run it from a normal terminal: inside a packaged app's process tree (e.g. Claude Desktop)
 # Windows redirects the registry writes into that app's private copy, where nothing sees them.
 [offload]
@@ -271,6 +276,11 @@ Discord.exe
 zen.exe
 steamwebhelper.exe
 Claude.exe
+Bionic.exe
+LM Studio.exe
+Antigravity.exe
+stremio-shell-ng.exe
+chrome.exe
 msedgewebview2.exe
 SignalRgb.exe
 QtWebEngineProcess.exe
@@ -278,7 +288,7 @@ NZXT CAM.exe
 CurseForge.exe
 
 # The agent (opti-loader) never moves these to the iGPU, even when they run windowless
-# in the background: capture, AI and creative apps that need the discrete GPU when you use them.
+# in the background: capture, CUDA inference and creative apps that need the discrete GPU when you use them.
 [keep-gpu]
 NVIDIA Overlay.exe
 ShareX.exe
@@ -292,8 +302,6 @@ Resolve.exe
 RobloxStudioBeta.exe
 Unity.exe
 UnrealEditor.exe
-Bionic.exe
-LM Studio.exe
 llama-server.exe
 sd-server.exe
 
@@ -321,6 +329,10 @@ XboxPcApp.exe
 zen.exe
 \imput\Helium\Application\   # Helium: its exe is chrome.exe, so the name would keep Google Chrome too
 Claude.exe
+stremio-shell-ng.exe
+stremio-runtime.exe
+stremio.exe
+SnippingTool.exe
 NZXT CAM.exe
 cam_helper.exe
 FanControl.exe

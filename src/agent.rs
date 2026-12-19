@@ -20,7 +20,8 @@ use crate::offload::{self, Ensured};
 use crate::prefs::{self, Prefs};
 use crate::rules::{Classifier, Config, Mode, eq_name};
 use crate::sys::{self, Snapshot, dos_path, image_path, wide};
-use crate::{aimode, detect, gpu, pick_session, reload, ui};
+use crate::trace::{self, Stage};
+use crate::{aimode, detect, gpu, pick_session, reload, tick, ui};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::io::Write;
@@ -69,6 +70,7 @@ unsafe extern "system" {
     fn WaitForSingleObject(h: isize, ms: u32) -> u32;
     fn CloseHandle(h: isize) -> i32;
     fn GetSystemTimeAsFileTime(t: *mut i64);
+    fn GetTickCount64() -> u64;
 }
 
 type WinEventProc = unsafe extern "system" fn(isize, u32, isize, i32, i32, u32, u32);
@@ -299,6 +301,19 @@ struct Agent {
     /// restarting (killed 3 times in 10 min): those are left alone for this session.
     kills: Vec<(String, Instant)>,
     given_up: Vec<String>,
+    /// When `snap` was last taken by `refresh` (None: not to be trusted, e.g. after a restart).
+    snap_at: Option<Instant>,
+    /// Inside `tick`, and when it began (see `tick::snap_shareable`).
+    in_tick: bool,
+    tick_start: Instant,
+    /// The tick's evacuation took `snap` a moment ago: `apply` uses it instead of another.
+    share_snap: bool,
+    /// What each process in `snap` is by its image path (empty with OPTI_LEGACY_TICK=1).
+    facts: Vec<tick::PathFacts>,
+    /// The last time the GPU half of the evacuation ran (see `tick::gpu_part_due`).
+    gpu_part_at: Option<Instant>,
+    /// The audio reading of the current tick, shared by `note_sound` and the iGPU passes.
+    audio: Option<(Instant, crate::audio::Pass)>,
 }
 
 thread_local! {
@@ -381,6 +396,51 @@ fn audio_names(t: &crate::sys::Table) -> Vec<&[u16]> {
     (0..t.procs.len()).filter(|&i| pids.contains(&t.procs[i].pid)).map(|i| t.name(i)).collect()
 }
 
+/// The tick's audio reading: read once, then shared with everything else that asks within
+/// `tick::AUDIO_SHARE` (`note_sound`, and the iGPU passes before it).
+fn audio_pass(slot: &mut Option<(Instant, crate::audio::Pass)>) -> &crate::audio::Pass {
+    if slot.as_ref().is_some_and(|(at, _)| at.elapsed() >= tick::AUDIO_SHARE) {
+        *slot = None;
+    }
+    &slot.get_or_insert_with(|| (Instant::now(), crate::audio::pass())).1
+}
+
+/// `audio_names` from the shared reading instead of a walk of its own.
+fn audio_names_shared<'a>(t: &'a crate::sys::Table, slot: &mut Option<(Instant, crate::audio::Pass)>) -> Vec<&'a [u16]> {
+    let pids: Vec<u32> = audio_pass(slot).peaks.iter().map(|s| s.0).collect();
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    (0..t.procs.len()).filter(|&i| pids.contains(&t.procs[i].pid)).map(|i| t.name(i)).collect()
+}
+
+/// Whether `i` could be restarted onto the iGPU as a young app, by everything `evacuate` checks
+/// before it looks at windows and VRAM. The tick runs the GPU half of the evacuation every
+/// time this holds for some process, as it always did; keep it in step with the "young" loop
+/// there (it may say yes where the loop says no, never the reverse).
+fn young_prefilter(
+    cfg: &Config, c: &Classifier, t: &crate::sys::Table, i: usize, session: u32, me: u32, now: i64, tried: &[String],
+) -> bool {
+    let p = t.procs[i];
+    let name = t.name(i);
+    if p.session != session
+        || p.pid == me
+        || now < p.create
+        || (now - p.create) / 10_000_000 >= YOUNG_S
+        || !c.parent(t, i).is_none_or(|pi| eq_name(t.name(pi), "explorer.exe"))
+        || c.protected[i]
+        || never_slowed(cfg, name)
+        || Config::listed(&cfg.ai, name)
+        || Config::listed(&cfg.ai_protect, name)
+        || Config::listed(&cfg.keep_gpu, name)
+        || Config::listed(&cfg.launchers, name)
+        || Config::listed(&cfg.essential, name)
+    {
+        return false;
+    }
+    !tried.contains(&String::from_utf16_lossy(name).to_ascii_lowercase())
+}
+
 thread_local! {
     static AGENT: RefCell<Option<Agent>> = const { RefCell::new(None) };
 }
@@ -419,13 +479,31 @@ fn now_filetime() -> i64 {
 }
 
 impl Agent {
+    /// Whether the snapshot the tick's evacuation took is still the tick's: `apply` then uses it
+    /// instead of taking another (the two ran under 100 ms apart). Once per tick.
+    fn take_shared_snap(&mut self) -> bool {
+        let shared = std::mem::take(&mut self.share_snap);
+        shared && !tick::legacy() && tick::snap_shareable(self.in_tick, self.snap_at.map(|t| t.elapsed()))
+    }
+
     /// Re-reads processes and the session (game / AI), so protection is current.
     fn refresh(&mut self) -> bool {
-        if let Err(e) = self.snap.refresh() {
+        let _s = trace::span(Stage::Refresh);
+        let snapped = {
+            let _s = trace::span(Stage::Snapshot);
+            self.snap.refresh()
+        };
+        if let Err(e) = snapped {
+            self.snap_at = None;
             self.log.line(&format!("snapshot failed: {e}"));
             return false;
         }
-        let det = detect(&self.cfg, &self.snap, &mut self.path);
+        self.snap_at = Some(Instant::now());
+        let mut det = {
+            let _s = trace::span(Stage::Detect);
+            detect(&self.cfg, &self.snap, &mut self.path)
+        };
+        self.facts = std::mem::take(&mut det.facts);
         self.game_running = !det.games.is_empty();
         self.games = det.games.clone();
         self.ais = det.ais.clone();
@@ -513,8 +591,10 @@ impl Agent {
         // flush its TLB (game stutter), and they fault it all back in; low memory priority lets
         // Windows take their RAM first, gradually, only when it needs it
         let trim = false;
+        let _s = trace::span(Stage::Apply);
         // fresh in every mode: Passive's bloat check and the foreground record read it too
-        if !self.refresh() {
+        // (the tick's evacuation took one a moment ago: that one, see `take_shared_snap`)
+        if !self.take_shared_snap() && !self.refresh() {
             return;
         }
         self.boost();
@@ -681,11 +761,20 @@ impl Agent {
             return;
         };
         let mut moves = act::igpu_moves(&self.cfg, &self.snap.t, &self.c, &v, luid);
+        // In AI Workload, foreground focus shouldn't stop a configured [igpu] app from moving off
+        // the discrete GPU (the user explicitly asked to free VRAM for local AI).
+        if self.prefs.mode == prefs::Mode::Ai {
+            for m in moves.iter_mut() {
+                if m.skip == Some("in use (it has the foreground window)") {
+                    m.skip = None;
+                }
+            }
+        }
         // an app with an audio stream open waits: restarting it reopens the stream, and a
         // Bluetooth headset switches profiles (stereo / hands-free) and drops for a moment
         {
             let t = &self.snap.t;
-            let names = audio_names(t);
+            let names = if tick::legacy() { audio_names(t) } else { audio_names_shared(t, &mut self.audio) };
             for m in moves.iter_mut().filter(|m| m.skip.is_none()) {
                 if names.iter().any(|n| *n == t.name(m.root)) {
                     m.skip = Some("audio stream open (a restart would drop a Bluetooth headset)");
@@ -709,6 +798,7 @@ impl Agent {
                 Ok(done) => self.igpu_tried.extend(done.into_iter().map(|n| n.to_ascii_lowercase())),
                 Err(e) => report.push(format!("restart failed: {e}")),
             }
+            self.snap_at = None; // apps were closed and started: this snapshot is history
             for l in report {
                 self.log.line(l.trim());
             }
@@ -777,9 +867,11 @@ impl Agent {
         }
     }
 
-    /// Runs the elevated task that stops or starts the [ai-services] for the mode just set.
+    /// Runs the elevated task that stops or starts the [ai-services] (and flushes leaked DWM VRAM in AI Workload).
     fn sync_services(&mut self, was: prefs::Mode) {
-        if self.cfg.ai_services.is_empty() || (!heavy(self.prefs.mode) && !heavy(was) && !crate::aisvc::pending()) {
+        if (self.cfg.ai_services.is_empty() && self.prefs.mode != prefs::Mode::Ai)
+            || (!heavy(self.prefs.mode) && !heavy(was) && !crate::aisvc::pending())
+        {
             return;
         }
         self.svc_pending = None;
@@ -792,7 +884,14 @@ impl Agent {
     /// Which [ai-services] conditions hold now. None when the context can't be read (logged
     /// once per distinct error): the caller skips this look.
     fn services_signature(&mut self) -> Option<Vec<bool>> {
-        match crate::aisvc::context(&self.cfg) {
+        // inside a tick the evacuation just took a snapshot: read the context from it, not from a
+        // third one (and its path facts, so no image path is read again)
+        let ctx = if self.tick_snap() {
+            crate::aisvc::context_from(&self.cfg, &self.snap, &self.games, &self.facts, &mut self.path)
+        } else {
+            crate::aisvc::context(&self.cfg)
+        };
+        match ctx {
             Ok(c) => {
                 self.ctx_err.clear();
                 Some(crate::aisvc::signature(&self.cfg, &c))
@@ -860,6 +959,22 @@ impl Agent {
         }
     }
 
+    /// `tick::gpu_part_due` for this tick (`forced`: a mode entry); notes the run when it is due.
+    /// A young app is any process `young_prefilter` accepts: it keeps the GPU half running every
+    /// tick, as before, until it is 90 s old, restarted, or filtered out. Within one tick of an
+    /// app appearing it is therefore looked at, VRAM and window included.
+    fn gpu_part_due(&mut self, forced: bool) -> bool {
+        let young = !forced && {
+            let (t, now) = (&self.snap.t, now_filetime());
+            (0..t.procs.len()).any(|i| young_prefilter(&self.cfg, &self.c, t, i, self.session, self.me, now, &self.igpu_tried))
+        };
+        let due = tick::gpu_part_due(forced, self.gpu_part_at.map(|t| t.elapsed()), young);
+        if due {
+            self.gpu_part_at = Some(Instant::now());
+        }
+        due
+    }
+
     /// AI Workload and Aggressive: everything that isn't AI or a game leaves the discrete GPU.
     /// Once per mode entry: the [igpu] apps (Zen, Discord...) are restarted there and explorer
     /// is restarted (unless it has a window open: a folder, a copy, a dialog). Every pass:
@@ -867,6 +982,8 @@ impl Agent {
     /// discover's), and an app you opened under 90 s ago that landed there is restarted onto
     /// the iGPU once. What stays: dwm and csrss, which live on the GPU that drives the screen.
     fn evacuate(&mut self) {
+        // None: a mode change (or the start) asked for it now
+        let forced = self.evac_at.is_none();
         self.evac_at = Some(Instant::now());
         if !self.prefs.igpu {
             return;
@@ -878,6 +995,13 @@ impl Agent {
         } else if !self.refresh() {
             return;
         }
+        // The rest reads the VRAM counters, every window and every process's path. It can only
+        // change something on a mode entry, while a young app could still be restarted, and
+        // otherwise now and then (see tick::gpu_part_due); the snapshot above is the tick's.
+        if !tick::legacy() && !self.gpu_part_due(first || forced) {
+            return;
+        }
+        let _g = trace::span(Stage::GpuPart);
         let Ok(v) = gpu::read() else { return };
         // a real second GPU, not the one that holds the most VRAM (igpu_pass's guard)
         let Some(luid) = gpu::low_power_luid().filter(|&l| !gpu::pdh_name(l).eq_ignore_ascii_case(&v.adapter)) else {
@@ -892,24 +1016,32 @@ impl Agent {
         let mut young: Vec<act::Move> = Vec::new();
         let mut audio: Option<Vec<&[u16]>> = None;
 
-        // Just opened by you (started from explorer, with a window) and on the dGPU: restart
-        // it onto the iGPU now. VRAM counted over its own process tree.
+        let force_ai = first && self.prefs.mode == prefs::Mode::Ai && !self.game_running;
+        // On AI Workload entry, force-evacuate EVERY non-AI, non-game, non-keep-gpu app holding
+        // >= 16 MB on the discrete GPU onto the iGPU (even older apps and [essential] apps that
+        // stayed open). On later ticks / Aggressive mode, only restart apps just opened (< 90 s).
         for i in 0..n {
             let p = t.procs[i];
             let name = t.name(i);
+            let is_young = now >= p.create
+                && (now - p.create) / 10_000_000 < YOUNG_S
+                && act::has_window(&wins, p.pid)
+                && self.c.parent(t, i).is_none_or(|pi| eq_name(t.name(pi), "explorer.exe"))
+                && !Config::listed(&self.cfg.essential, name);
+            // For force_ai, only act on the app's top process (parent doesn't share its exe name)
+            let is_top = self.c.parent(t, i).is_none_or(|pi| t.name(pi) != name);
             if p.session != self.session
                 || p.pid == self.me
-                || now < p.create
-                || (now - p.create) / 10_000_000 >= YOUNG_S
-                || !act::has_window(&wins, p.pid)
-                || !self.c.parent(t, i).is_none_or(|pi| eq_name(t.name(pi), "explorer.exe"))
+                || (!force_ai && !is_young)
+                || (force_ai && !is_top)
                 || self.c.protected[i]
                 || never_slowed(&self.cfg, name)
                 || Config::listed(&self.cfg.ai, name)
                 || Config::listed(&self.cfg.ai_protect, name)
                 || Config::listed(&self.cfg.keep_gpu, name)
                 || Config::listed(&self.cfg.launchers, name)
-                || Config::listed(&self.cfg.essential, name)
+                || in_tree_of(t, &self.c, i, &self.cfg.ai)
+                || in_tree_of(t, &self.c, i, &self.cfg.keep_gpu)
             {
                 continue;
             }
@@ -940,48 +1072,52 @@ impl Agent {
             if dgpu < act::MIN_DGPU || dgpu > DISCOVER_MAX || act::moved(dgpu, igpu) {
                 continue;
             }
-            if image_path(p.pid, &mut self.path) && self.cfg.is_game(&self.path) {
+            if (image_path(p.pid, &mut self.path) && self.cfg.is_game(&self.path)) || in_game_tree(t, &self.c, i, &self.games) {
                 continue;
             }
             let Some(exe) = dos_path(p.pid) else { continue };
             let lower = exe.to_ascii_lowercase();
+            // Packaged MSIX apps under \WindowsApps\ can't be safely relaunched via CreateProcess;
+            // the preference loop below writes their UserGpuPreferences so their next launch moves.
             if lower.starts_with(&windir) || lower.contains(r"\windowsapps\") || offload::in_call(&exe) {
                 continue;
             }
             // an open audio stream: a restart would drop a Bluetooth headset for a moment.
             // By exe name, as igpu_pass does: a browser plays from a same-named child process.
-            let sound = audio.get_or_insert_with(|| audio_names(t));
+            let sound = audio.get_or_insert_with(|| if tick::legacy() { audio_names(t) } else { audio_names_shared(t, &mut self.audio) });
             if sound.iter().any(|s| *s == name) {
                 continue;
             }
-            let dir = std::path::Path::new(&exe).parent().map(|d| d.to_path_buf()).unwrap_or_default();
-            let via = if dir.join("resources.pak").exists() || dir.join("chrome_100_percent.pak").exists() {
-                crate::rules::Via::Switch
-            } else {
-                crate::rules::Via::Plain
-            };
+            let via = detect_igpu_via(&self.cfg, name, &exe);
+            // Always persist the Windows iGPU preference too, so future restarts stay on the iGPU
+            let _ = offload::ensure(&exe);
             young.push(act::Move { root: i, procs: 1, dgpu, igpu, via, skip: None });
         }
 
         // Everything else on the dGPU gets the iGPU preference, from its next start.
+        // Apps explicitly listed in [offload] (e.g. Claude.exe, Bionic.exe) still get their
+        // versioned path refreshed here even if they are in [ai] / [ai-protect] or \WindowsApps\.
         let mut explorer: Option<usize> = None;
         for i in 0..n {
             let p = t.procs[i];
             let used = v.of(p.pid);
             let name = t.name(i);
+            let listed_offload = should_write_offload_pref(&self.cfg, name);
             if used < 4 << 20
                 || used > DISCOVER_MAX
                 || now < p.create
-                || (now - p.create) / 10_000_000 < DISCOVER_MIN_AGE_S
+                || (!listed_offload && !force_ai && (now - p.create) / 10_000_000 < DISCOVER_MIN_AGE_S)
                 || p.session != self.session
                 || p.pid == self.me
                 || eq_name(name, "dwm.exe")
                 || eq_name(name, "csrss.exe")
-                || Config::listed(&self.cfg.ai, name)
-                || Config::listed(&self.cfg.ai_protect, name)
                 || Config::listed(&self.cfg.keep_gpu, name)
-                || in_tree_of(t, &self.c, i, &self.cfg.ai)
                 || in_tree_of(t, &self.c, i, &self.cfg.keep_gpu)
+                || (!listed_offload && (
+                    Config::listed(&self.cfg.ai, name)
+                    || Config::listed(&self.cfg.ai_protect, name)
+                    || in_tree_of(t, &self.c, i, &self.cfg.ai)
+                ))
             {
                 continue;
             }
@@ -1041,7 +1177,24 @@ impl Agent {
             for m in &young {
                 self.igpu_tried.push(String::from_utf16_lossy(t.name(m.root)).to_ascii_lowercase());
             }
-            lines.extend(report.into_iter().map(|l| format!("new app off the dGPU: {}", l.trim())));
+            let tag = if force_ai { "AI Workload force-iGPU" } else { "new app off the dGPU" };
+            lines.extend(report.into_iter().map(|l| format!("{tag}: {}", l.trim())));
+            self.snap_at = None; // apps were closed and started: `apply` takes its own snapshot
+        }
+
+        // In AI Workload, check if dwm.exe is leaking discrete VRAM and warn if the elevated
+        // AI services task isn't installed to flush it automatically.
+        if force_ai && self.task_missing {
+            let dwm_bytes: u64 = (0..n)
+                .filter(|&i| eq_name(t.name(i), "dwm.exe"))
+                .map(|i| v.of(t.procs[i].pid))
+                .sum();
+            if crate::aisvc::dwm_should_flush(dwm_bytes, self.game_running, false) {
+                lines.push(format!(
+                    "dwm.exe is holding {} MB on the discrete GPU (leak). Run `kill-optimizer ai-services install` as admin so AI Workload can flush it automatically.",
+                    dwm_bytes >> 20
+                ));
+            }
         }
 
         if let Some(i) = explorer.filter(|_| first && !self.game_running) {
@@ -1050,6 +1203,7 @@ impl Agent {
                 lines.push("explorer has a window open (folder, copy, dialog): not restarted".into());
             } else if let Ok(h) = act::open(p.pid, p.create, 0x0001) {
                 if unsafe { TerminateProcess(h.0, 1) } != 0 {
+                    self.snap_at = None;
                     lines.push("explorer restarted onto the iGPU".into());
                     // Windows normally starts the shell again by itself; if not, we do
                     std::thread::spawn(|| {
@@ -1067,7 +1221,19 @@ impl Agent {
         }
     }
 
+    /// Whether `snap` was taken during this tick, a moment ago: what the tick's later steps use
+    /// instead of taking their own (see `tick::snap_shareable`). Never with OPTI_LEGACY_TICK=1.
+    fn tick_snap(&self) -> bool {
+        !tick::legacy()
+            && self.snap_at.is_some_and(|t| t >= self.tick_start)
+            && tick::snap_shareable(self.in_tick, self.snap_at.map(|t| t.elapsed()))
+    }
+
     fn tick(&mut self) {
+        trace::begin_tick();
+        self.in_tick = true;
+        self.tick_start = Instant::now();
+        self.share_snap = false;
         let el = self.start.elapsed().as_secs();
         let due = IGPU_PASSES.iter().filter(|&&s| el >= s).count();
         let igpu = self.prefs.igpu;
@@ -1084,8 +1250,12 @@ impl Agent {
             }
         }
         if heavy(self.prefs.mode) && !self.busy && self.evac_at.is_none_or(|t| t.elapsed() >= EVAC_EVERY) {
+            let _s = trace::span(Stage::Evacuate);
             self.evacuate();
         }
+        // the evacuation (or an iGPU pass) just took a snapshot: `apply` and the services check
+        // use it (unless a restart made it history, which clears `snap_at`)
+        self.share_snap = self.tick_snap();
         if self.reload_pending && !self.busy && self.prefs.mode == prefs::Mode::Ai {
             self.reload_pending = false;
             let (hwnd, before) = (self.hwnd, self.vram_before_ai);
@@ -1101,18 +1271,29 @@ impl Agent {
             });
         }
         if !self.busy {
+            let _s = trace::span(Stage::Services);
             self.watch_services();
         }
         self.note_sound();
         self.apply();
-        self.note_fg();
-        self.note_cpu();
+        {
+            let _s = trace::span(Stage::NoteFg);
+            self.note_fg();
+        }
+        {
+            let _s = trace::span(Stage::NoteCpu);
+            self.note_cpu();
+        }
         self.ticks = self.ticks.wrapping_add(1);
         // AI Workload looks every sweep (15 s) for apps that start by themselves; the others
         // every minute, so the scan never competes with a game for long
         if self.prefs.mode == prefs::Mode::Ai || self.ticks % BLOAT_EVERY == 0 {
+            let _s = trace::span(Stage::Bloat);
             self.check_bloat();
         }
+        self.in_tick = false;
+        self.share_snap = false;
+        trace::end_tick();
     }
 
     /// Remembers that the app in front is in use now (the snapshot is fresh from `apply`):
@@ -1174,7 +1355,14 @@ impl Agent {
     /// Which apps play sound now, by exe name (all of an app's processes run free, as the
     /// app in front does: the sound may come from a helper).
     fn note_sound(&mut self) {
-        let pids = crate::audio::playing_pids();
+        let _s = trace::span(Stage::Sound);
+        // one reading serves both questions (and the iGPU passes of this tick): the old path
+        // walks the endpoints for the audible ones and again for the Bluetooth ones
+        let pass = if tick::legacy() { None } else { Some(audio_pass(&mut self.audio)) };
+        let pids = match pass {
+            Some(p) => p.playing(),
+            None => crate::audio::playing_pids(),
+        };
         let now = Instant::now();
         let t = &self.snap.t;
         for i in 0..t.procs.len() {
@@ -1188,7 +1376,10 @@ impl Agent {
         }
         // one reading can fall in a pause between songs: audible in the last 45 s counts
         self.heard.retain(|(_, at)| at.elapsed().as_secs() < 45);
-        let bt = crate::audio::bluetooth_pids();
+        let bt = match pass {
+            Some(p) => p.bluetooth.clone(),
+            None => crate::audio::bluetooth_pids(),
+        };
         let mut bt_names: Vec<String> = Vec::new();
         for i in 0..t.procs.len() {
             // a listener (SignalRGB's loopback) doesn't own the headset: closing it can't drop it
@@ -1293,6 +1484,29 @@ impl Agent {
                 !recent && !busy.contains(&n) && self.prefs.choice(&self.cfg, &n) == prefs::Choice::StayClosed
             });
             if !any {
+                return;
+            }
+        } else if apps_idle.is_some() && ai_since_s.is_none() && !tick::legacy() {
+            // Aggressive closes any app unused long enough, so its pre-check must be exact (it is
+            // `aimode::plan`'s own tests, run on the snapshot and the path facts we already have):
+            // without it the worker took a snapshot and read every image path twice, every minute,
+            // to find nothing
+            let pre = tick::Pre {
+                cfg: &self.cfg,
+                prefs: &self.prefs,
+                c: &self.c,
+                t: &self.snap.t,
+                facts: &self.facts,
+                session: self.session,
+                me: self.me,
+                now: now_filetime(),
+                game_launchers: &self.game_launchers,
+                used: &used,
+                busy: &busy,
+                bloat_idle,
+                apps_idle,
+            };
+            if !pre.any_candidate() {
                 return;
             }
         }
@@ -1506,6 +1720,7 @@ impl Agent {
         // entering AI Workload or Aggressive from a light mode clears the discrete GPU from
         // scratch; moving between the two keeps what was already tried (no second restarts)
         self.evac_at = None;
+        gpu::forget_luids(); // a mode entry reads the adapters again (see gpu::low_power_luid)
         if heavy(m) && !heavy(was) {
             self.shell_done = false;
             self.igpu_tried.clear();
@@ -1668,7 +1883,10 @@ impl Agent {
                     self.log.line(&format!("start at sign-in: {e}"));
                 }
             }
-            1 => self.prefs.igpu = !self.prefs.igpu,
+            1 => {
+                self.prefs.igpu = !self.prefs.igpu;
+                self.gpu_part_at = None; // switched on: the GPU half runs at the next tick, not within 90 s
+            }
             2 => self.prefs.bloat = !self.prefs.bloat,
             3 => self.prefs.ai_closes_games = !self.prefs.ai_closes_games,
             4 => {
@@ -2182,7 +2400,18 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
         prefs.mode = prefs::Mode::Normal; // never close everything at sign-in
         let _ = prefs.save();
     }
-    aimode::forget_all(); // a new session: what an earlier one closed isn't "closed" now
+    // Only clear ai-closed.txt after an actual reboot; restarting/updating opti-loader mid-session
+    // must keep the list so "Relaunch apps" still brings back what AI Workload closed.
+    let closed_file = data_dir().join("ai-closed.txt");
+    let boot_age = Duration::from_millis(unsafe { GetTickCount64() });
+    let stale_from_prev_boot = std::fs::metadata(&closed_file)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age > boot_age);
+    if stale_from_prev_boot {
+        aimode::forget_all();
+    }
     let mut args = Vec::new();
     let (cfg, from) = crate::load_config(&mut args)?;
     let me = unsafe { sys::GetCurrentProcessId() };
@@ -2291,6 +2520,13 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
             busy_names: Vec::new(),
             kills: Vec::new(),
             given_up: Vec::new(),
+            snap_at: None,
+            in_tick: false,
+            tick_start: Instant::now(),
+            share_snap: false,
+            facts: Vec::new(),
+            gpu_part_at: None,
+            audio: None,
         })
     });
     // first thing: background GPU work to the iGPU, then efficiency mode
@@ -2329,6 +2565,8 @@ fn run_agent(for_secs: Option<u32>) -> Result<String, String> {
         a.register_hotkeys(false);
         a.release_all();
         resync = !a.cfg.ai_services.is_empty() && (heavy(a.prefs.mode) || crate::aisvc::pending());
+        // OPTI_TRACE=1: p50 / p95 / max per stage of the last 512 ticks
+        trace::dump(&mut |l| a.log.line(l));
         a.log.line("stopped");
     });
     if resync {
@@ -2541,6 +2779,7 @@ pub fn main(mut args: Vec<String>) -> i32 {
                 Some("stop") => crate::load_config(&mut a).and_then(|(cfg, _)| crate::aisvc::stop(&cfg, None)),
                 Some("start") => crate::load_config(&mut a).and_then(|(cfg, _)| crate::aisvc::start(&cfg, &[])),
                 Some("sync") => crate::load_config(&mut a).and_then(|(cfg, _)| crate::aisvc::sync(&cfg)),
+                Some("flush-dwm") => crate::aisvc::flush_dwm(args.iter().any(|x| x == "--force")),
                 _ => Err(USAGE.into()),
             };
             let mut log = Log::open();
@@ -2634,4 +2873,104 @@ pub fn main(mut args: Vec<String>) -> i32 {
         unsafe { MessageBoxW(0, t.as_ptr(), c.as_ptr(), icon) };
     }
     code
+}
+
+/// Picks how to force-restart an app onto the iGPU: explicit `[igpu]` config first, else
+/// Chromium/Electron switch, else Qt WebEngine env, else Windows UserGpuPreferences.
+fn detect_igpu_via(cfg: &Config, name: &[u16], exe: &str) -> crate::rules::Via {
+    if let Some(&(_, via)) = cfg.igpu.iter().find(|(x, _)| eq_name(name, x)) {
+        return via;
+    }
+    let dir = std::path::Path::new(exe).parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    if dir.join("resources.pak").exists() || dir.join("chrome_100_percent.pak").exists() {
+        crate::rules::Via::Switch
+    } else if dir.join("QtWebEngineProcess.exe").exists()
+        || dir.join("Qt6WebEngineCore.dll").exists()
+        || dir.join("Qt5WebEngineCore.dll").exists()
+    {
+        crate::rules::Via::QtEnv
+    } else {
+        crate::rules::Via::Plain
+    }
+}
+
+/// True when `name` is explicitly in `[offload]` and NOT in `[keep-gpu]`, so `evacuate()`
+/// refreshes its `UserGpuPreferences` path (including versioned MSIX / Electron apps like
+/// `Claude.exe` and `Bionic.exe`) without ever restarting `[ai]` / `[ai-protect]` mid-chat.
+fn should_write_offload_pref(cfg: &Config, name: &[u16]) -> bool {
+    Config::listed(&cfg.offload, name) && !Config::listed(&cfg.keep_gpu, name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::{Session, parse};
+    use crate::sys::Table;
+
+    const NOW: i64 = 1_000_000 * 10_000_000;
+
+    fn w(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn cfg() -> Config {
+        parse("[ai]\nbionic.exe\n[keep-gpu]\nobs64.exe\n[launchers]\nsteam.exe\n[essential]\nnzxt cam.exe\n[protect]\nvgc.exe\n").unwrap()
+    }
+
+    /// Process 0: an old `parent`; process 1: its child `name`, `age_s` old, in `session`.
+    fn world(cfg: &Config, parent: &str, name: &str, age_s: i64, session: u32) -> (Classifier, Table) {
+        let mut t = Table::default();
+        t.push(100, 4, NOW - 9_999 * 10_000_000, 0, &w(parent));
+        t.procs[0].session = 1;
+        t.push(200, 100, NOW - age_s * 10_000_000, 0, &w(name));
+        t.procs[1].session = session;
+        let mut c = Classifier::default();
+        c.run(cfg, &t, Mode::Passive, Session { game: true, ai: false }, &[false, false], 9999);
+        (c, t)
+    }
+
+    fn young(parent: &str, name: &str, age_s: i64, session: u32, tried: &[&str]) -> bool {
+        let cfg = cfg();
+        let (c, t) = world(&cfg, parent, name, age_s, session);
+        let tried: Vec<String> = tried.iter().map(|s| s.to_string()).collect();
+        young_prefilter(&cfg, &c, &t, 1, 1, 9999, NOW, &tried)
+    }
+
+    #[test]
+    fn an_app_explorer_just_started_is_a_young_candidate_until_90_seconds() {
+        assert!(young("explorer.exe", "notepad.exe", 0, 1, &[]));
+        assert!(young("explorer.exe", "notepad.exe", 89, 1, &[]));
+        assert!(!young("explorer.exe", "notepad.exe", 90, 1, &[]));
+        assert!(!young("explorer.exe", "notepad.exe", -5, 1, &[])); // created "in the future": clock skew
+    }
+
+    #[test]
+    fn only_what_the_young_loop_would_restart_is_a_candidate() {
+        assert!(!young("explorer.exe", "notepad.exe", 10, 2, &[])); // another session
+        assert!(!young("cmd.exe", "notepad.exe", 10, 1, &[])); // started by a shell, not by you from Explorer
+        assert!(!young("explorer.exe", "notepad.exe", 10, 1, &["notepad.exe"])); // restarted once already
+        for name in ["setup.exe", "bionic.exe", "bionic-helper.exe", "obs64.exe", "steam.exe", "nzxt cam.exe", "vgc.exe"] {
+            assert!(!young("explorer.exe", name, 10, 1, &[]), "{name}");
+        }
+        // started by nothing (its parent is gone): Explorer-started as far as we can tell
+        let cfg = cfg();
+        let mut t = Table::default();
+        t.push(200, 777, NOW - 10 * 10_000_000, 0, &w("notepad.exe"));
+        t.procs[0].session = 1;
+        let mut c = Classifier::default();
+        c.run(&cfg, &t, Mode::Passive, Session { game: true, ai: false }, &[false], 9999);
+        assert!(young_prefilter(&cfg, &c, &t, 0, 1, 9999, NOW, &[]));
+        // and never ourselves
+        assert!(!young_prefilter(&cfg, &c, &t, 0, 1, 200, NOW, &[]));
+    }
+
+    #[test]
+    fn explicitly_offloaded_ai_shells_refresh_gpu_pref_but_keep_gpu_never_does() {
+        let c = parse("[ai]\nbionic.exe\nllama-server.exe\n[ai-protect]\nclaude.exe\n[offload]\nclaude.exe\nbionic.exe\nllama-server.exe\n[keep-gpu]\nllama-server.exe\n").unwrap();
+        assert!(should_write_offload_pref(&c, &w("Claude.exe")));
+        assert!(should_write_offload_pref(&c, &w("Bionic.exe")));
+        // [keep-gpu] always wins over [offload]
+        assert!(!should_write_offload_pref(&c, &w("llama-server.exe")));
+        assert!(!should_write_offload_pref(&c, &w("obs64.exe")));
+    }
 }

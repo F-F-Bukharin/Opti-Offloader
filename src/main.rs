@@ -17,12 +17,13 @@ kill-optimizer top [ram|vram]
     RAM and dedicated VRAM per app, biggest first.
 kill-optimizer offload [--undo]
     Move the [offload] apps to the iGPU (Windows graphics preference; applies at their next launch).
-kill-optimizer ai-services install | uninstall | sync | stop | start
-    install    register the elevated task that stops/starts the [ai-services] (admin; run again after editing config.txt)
+kill-optimizer ai-services install | uninstall | sync | stop | start | flush-dwm [--force]
+    install    register the elevated task that stops/starts the [ai-services] and flushes leaked DWM VRAM (admin; run again after editing config.txt)
     uninstall  remove that task and its Program Files copy (admin)
     sync       stop or start the [ai-services] to match the current mode, as the task does
     stop       stop every [ai-services] service now and record them (admin)
     start      start again the services that stop or sync recorded (admin)
+    flush-dwm  restart dwm.exe if it holds >= 1200 MB on the discrete GPU (--force: always; admin)
 Options: --config <file>   (default: config.txt beside the exe, then in the current folder)";
 
 fn main() {
@@ -31,7 +32,7 @@ fn main() {
         Some("plan") => plan(&cfg, &from, &args[1..]),
         Some("top") => top(&args[1..]),
         Some("restore") => act::restore(),
-        Some("ai-services") => ai_services(&cfg, args.get(1).map(String::as_str)),
+        Some("ai-services") => ai_services(&cfg, args.get(1).map(String::as_str), &args[1..]),
         Some("offload") => offload::run(&cfg, args.iter().any(|a| a == "--undo")),
         _ => {
             eprintln!("{USAGE}");
@@ -361,8 +362,8 @@ fn top(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `ai-services install|uninstall|sync|stop|start`: the services AI Workload pauses.
-fn ai_services(cfg: &kill_optimizer::rules::Config, what: Option<&str>) -> Result<(), String> {
+/// `ai-services install|uninstall|sync|stop|start|flush-dwm`: the services AI Workload pauses.
+fn ai_services(cfg: &kill_optimizer::rules::Config, what: Option<&str>, args: &[String]) -> Result<(), String> {
     use kill_optimizer::aisvc;
     match what {
         Some("install") => {
@@ -374,7 +375,16 @@ fn ai_services(cfg: &kill_optimizer::rules::Config, what: Option<&str>) -> Resul
         Some("sync") => println!("{}", aisvc::sync(cfg)?.join("\n")),
         Some("stop") => println!("{}", aisvc::stop(cfg, None)?.join("\n")),
         Some("start") => println!("{}", aisvc::start(cfg, &[])?.join("\n")),
-        _ => return Err("ai-services install | uninstall | sync | stop | start".into()),
+        Some("flush-dwm") => {
+            let force = args.iter().any(|a| a == "--force");
+            let lines = aisvc::flush_dwm(force)?;
+            if lines.is_empty() {
+                println!("dwm.exe is below the {} MB flush threshold (use --force to flush anyway)", aisvc::DWM_FLUSH_THRESHOLD >> 20);
+            } else {
+                println!("{}", lines.join("\n"));
+            }
+        }
+        _ => return Err("ai-services install | uninstall | sync | stop | start | flush-dwm [--force]".into()),
     }
     Ok(())
 }

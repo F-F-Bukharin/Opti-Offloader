@@ -4,9 +4,12 @@
 //! collection is enough. Also finds the iGPU's LUID through DXGI.
 
 use crate::sys::wide;
+use crate::tick::TtlCache;
 use std::ffi::c_void;
 use std::mem::{size_of, transmute, zeroed};
 use std::ptr::null_mut;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[link(name = "pdh")]
 unsafe extern "system" {
@@ -74,10 +77,34 @@ pub fn pdh_name(l: Luid) -> String {
 }
 
 /// The hardware adapter Windows ranks as minimum power (the iGPU on a desktop with one).
-/// LUIDs are assigned at boot, so read it fresh each session.
+/// LUIDs are assigned at boot, so read it fresh each session. The agent asks twice in every
+/// evacuation tick; the answer is kept for `LUID_TTL`, forgotten by `forget_luids` (mode
+/// entry), and re-read when the PDH adapter list stops naming it (see `read`).
+/// OPTI_LEGACY_TICK=1 asks DXGI every time. Only a found adapter is kept.
 pub fn low_power_luid() -> Option<Luid> {
+    if crate::tick::legacy() {
+        return low_power_luid_dxgi();
+    }
+    let mut c = LUID.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(l) = c.get(Instant::now(), LUID_TTL) {
+        return Some(*l);
+    }
+    let l = low_power_luid_dxgi()?;
+    c.put(Instant::now(), l);
+    Some(l)
+}
+
+fn low_power_luid_dxgi() -> Option<Luid> {
     adapter_desc(DXGI_GPU_PREFERENCE_MINIMUM_POWER).map(|d| (d.luid_high, d.luid_low))
 }
+
+/// The low-power adapter's LUID is re-read at its next use.
+pub fn forget_luids() {
+    LUID.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+const LUID_TTL: Duration = Duration::from_secs(600);
+static LUID: Mutex<TtlCache<Luid>> = Mutex::new(TtlCache::new());
 
 /// Dedicated memory of the adapter Windows ranks as high performance (the discrete GPU).
 pub fn high_perf_total() -> Option<u64> {
@@ -89,6 +116,7 @@ fn adapter_desc(pref: i32) -> Option<AdapterDesc1> {
     type Release = unsafe extern "system" fn(*mut c_void) -> u32;
     type EnumByPref = unsafe extern "system" fn(*mut c_void, u32, i32, *const Guid, *mut *mut c_void) -> i32;
     type GetDesc1 = unsafe extern "system" fn(*mut c_void, *mut AdapterDesc1) -> i32;
+    let _s = crate::trace::span(crate::trace::Stage::Dxgi);
     // SAFETY: standard COM calls through the documented vtable layouts above; every
     // object obtained is released exactly once.
     unsafe {
@@ -175,6 +203,11 @@ fn read_array(counter: isize, buf: &mut Vec<u64>, out: &mut Vec<(String, i64)>) 
     Ok(())
 }
 
+/// Whether the PDH adapter list (instance names) names the adapter `low` (None: nothing to name).
+fn names_adapter(items: &[(String, i64)], low: Option<&str>) -> bool {
+    low.is_none_or(|l| items.iter().any(|e| e.0.eq_ignore_ascii_case(l)))
+}
+
 /// Sorts by pid and merges duplicate pids (one process can use several adapters).
 fn merge(v: &mut Vec<(u32, u64)>) {
     v.sort_unstable();
@@ -191,6 +224,7 @@ fn merge(v: &mut Vec<(u32, u64)>) {
 /// Reads per-process dedicated VRAM, split between the adapter that uses the most
 /// dedicated memory (the discrete GPU on a desktop with an iGPU) and all others.
 pub fn read() -> Result<Vram, String> {
+    let _s = crate::trace::span(crate::trace::Stage::Pdh);
     let mut q = 0isize;
     let r = unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut q) };
     if r != 0 {
@@ -217,7 +251,13 @@ pub fn read() -> Result<Vram, String> {
         read_array(ca, &mut buf, &mut items)?;
         // The discrete GPU: the busiest adapter that isn't the low-power one, so moving
         // apps onto the iGPU can never make the iGPU look like the discrete GPU.
-        let low = low_power_luid().map(pdh_name);
+        let mut low = low_power_luid().map(pdh_name);
+        // a kept LUID that the adapter list doesn't name is stale (a driver reset hands out new
+        // ones): read it again
+        if !crate::tick::legacy() && !names_adapter(&items, low.as_deref()) {
+            forget_luids();
+            low = low_power_luid().map(pdh_name);
+        }
         let not_low = |e: &&(String, i64)| low.as_ref().is_none_or(|l| !e.0.eq_ignore_ascii_case(l));
         let (adapter, used) = items
             .iter()
@@ -254,6 +294,16 @@ mod tests {
     fn pdh_names_match_the_counter_format() {
         assert_eq!(pdh_name((0, 0x16509)), "luid_0x00000000_0x00016509_phys_0");
         assert_eq!(pdh_name((1, 0x5FD4_E761)), "luid_0x00000001_0x5FD4E761_phys_0");
+    }
+
+    #[test]
+    fn a_kept_luid_is_stale_when_the_adapter_list_no_longer_names_it() {
+        let items = vec![("luid_0x00000000_0x0001A2B3_phys_0".to_string(), 5), ("luid_0x00000001_0x5FD4E761_phys_0".to_string(), 9)];
+        assert!(names_adapter(&items, Some(&pdh_name((0, 0x1A2B3))))); // hex digits compare without case
+        assert!(names_adapter(&items, Some("LUID_0X00000000_0X0001A2B3_PHYS_0")));
+        assert!(!names_adapter(&items, Some(&pdh_name((0, 0x1A2B4)))));
+        assert!(names_adapter(&items, None)); // no iGPU found: nothing to check
+        assert!(!names_adapter(&[], Some("luid_0x00000000_0x00000001_phys_0")));
     }
 
     #[test]

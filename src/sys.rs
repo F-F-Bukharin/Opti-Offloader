@@ -174,6 +174,7 @@ struct SpiId {
 /// NT image path ("\Device\HarddiskVolume3\...") by pid, without opening a handle,
 /// so games and anti-cheat never see us. Returns false when the process is gone.
 pub fn image_path(pid: u32, out: &mut Vec<u16>) -> bool {
+    crate::trace::count(crate::trace::Stage::ImagePath);
     out.clear();
     if out.capacity() < 512 {
         out.reserve(512);

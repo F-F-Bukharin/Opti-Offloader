@@ -5,6 +5,9 @@
 
 use crate::rules::{Config, eq_name};
 use crate::sys::{Snapshot, dos_path, wide};
+use crate::tick::TtlCache;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
@@ -132,9 +135,34 @@ pub fn in_call(exe: &str) -> bool {
 
 const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008;
 
+/// How long a registry sweep for apps in a call is reused (the agent asks at every tick and
+/// every app switch; a call starts and ends far less often).
+const CALLS_TTL: Duration = Duration::from_secs(5);
+
 /// Lowercase exe file names of every desktop app Windows shows using the microphone or
-/// camera right now (in a call). One registry enumeration; no process handles.
+/// camera right now (in a call). The sweep of the last 5 s is reused (the agent and its worker
+/// ask within a second of each other); OPTI_LEGACY_TICK=1 sweeps every time.
 pub fn apps_in_call() -> Vec<String> {
+    if crate::tick::legacy() {
+        let _s = crate::trace::span(crate::trace::Stage::InCall);
+        return apps_in_call_now();
+    }
+    static CALLS: Mutex<TtlCache<Vec<String>>> = Mutex::new(TtlCache::new());
+    // held across the sweep: a second caller waits for the answer instead of sweeping again
+    let mut c = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = c.get(Instant::now(), CALLS_TTL) {
+        return v.clone();
+    }
+    let v = {
+        let _s = crate::trace::span(crate::trace::Stage::InCall);
+        apps_in_call_now()
+    };
+    c.put(Instant::now(), v.clone());
+    v
+}
+
+/// One registry enumeration; no process handles.
+pub(crate) fn apps_in_call_now() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for dev in ["microphone", "webcam"] {
         let sub = wide(&format!(

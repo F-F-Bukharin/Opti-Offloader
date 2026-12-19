@@ -54,7 +54,7 @@ pub struct Outcome {
 
 /// NT path of the Windows folder, lowercase UTF-16 with a trailing backslash
 /// ("\device\harddiskvolume3\windows\"), to match `image_path` without opening processes.
-fn windows_nt_prefix() -> Vec<u16> {
+pub(crate) fn windows_nt_prefix() -> Vec<u16> {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let (drive, rest) = root.split_at(2.min(root.len()));
     let d = wide(drive);
@@ -64,7 +64,7 @@ fn windows_nt_prefix() -> Vec<u16> {
     format!("{dev}{rest}\\").to_ascii_lowercase().encode_utf16().collect()
 }
 
-fn starts_ci(s: &[u16], lower_prefix: &[u16]) -> bool {
+pub(crate) fn starts_ci(s: &[u16], lower_prefix: &[u16]) -> bool {
     s.len() >= lower_prefix.len()
         && s.iter().zip(lower_prefix).all(|(&a, &b)| (if (65..=90).contains(&a) { a + 32 } else { a }) == b)
 }
@@ -134,6 +134,10 @@ fn filetime_now() -> i64 {
     t
 }
 
+/// Terminals and shells: they and everything they started are command-line work, never closed.
+pub(crate) const CONSOLE: [&str; 9] =
+    ["windowsterminal.exe", "openconsole.exe", "conhost.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe", "sh.exe", "wsl.exe"];
+
 /// Decides which apps AI Mode would act on: every user app except Windows, [protect], the AI
 /// apps, your "Never close" apps, this tool and its parents; games too unless `keep_games`.
 /// `only`: restrict to one exe name and what it started (for testing on a harmless app).
@@ -163,22 +167,30 @@ fn plan(cfg: &Config, prefs: &Prefs, me: u32, keep_games: bool, only: Option<&st
     let mut unix_tool = vec![false; n];
     // [essential] install folders (Helium, whose exe name chrome.exe is shared with Chrome)
     let mut kept_path = vec![false; n];
-    for i in 0..n {
-        if image_path(t.procs[i].pid, &mut path) {
-            in_windows[i] = starts_ci(&path, &win);
-            kept_path[i] = cfg.essential_paths.iter().any(|x| contains(&path, x));
-            packaged[i] = contains(&path, r"\windowsapps\");
-            unix_tool[i] = [r"\git\usr\bin\", r"\git\mingw64\bin\", r"\msys64\", r"\cygwin"].iter().any(|d| contains(&path, d));
+    if det.facts.len() == n {
+        // `detect` just read these paths (once per process, see tick::facts): the same four tests
+        for (i, f) in det.facts.iter().enumerate() {
+            in_windows[i] = f.in_windows;
+            kept_path[i] = f.kept_path;
+            packaged[i] = f.packaged;
+            unix_tool[i] = f.unix_tool;
+        }
+    } else {
+        for i in 0..n {
+            if image_path(t.procs[i].pid, &mut path) {
+                in_windows[i] = starts_ci(&path, &win);
+                kept_path[i] = cfg.essential_paths.iter().any(|x| contains(&path, x));
+                packaged[i] = contains(&path, r"\windowsapps\");
+                unix_tool[i] = [r"\git\usr\bin\", r"\git\mingw64\bin\", r"\msys64\", r"\cygwin"].iter().any(|d| contains(&path, d));
+            }
         }
     }
     let wins = act::top_windows();
     let windowed = |i: usize| act::has_window(&wins, t.procs[i].pid);
     // kept because an app above it is kept: your essentials, or a [protect] app that isn't
     // part of Windows (OBS's recorder, PowerToys' modules, NVIDIA Broadcast's helpers)
-    // command-line work: a terminal or shell, and whatever runs in it (a build, a script,
-    // Claude Code's tools), is something you started and are waiting on
-    const CONSOLE: [&str; 9] =
-        ["windowsterminal.exe", "openconsole.exe", "conhost.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe", "sh.exe", "wsl.exe"];
+    // command-line work (CONSOLE): a terminal or shell, and whatever runs in it (a build, a
+    // script, Claude Code's tools), is something you started and are waiting on
     let kept_by_ancestor = |i: usize| -> bool {
         let mut k = i;
         for _ in 0..16 {
@@ -586,7 +598,9 @@ pub struct Sweep<'a> {
 pub fn close_idle(cfg: &Config, prefs: &Prefs, me: u32, s: &Sweep) -> Result<Outcome, String> {
     let since = filetime_now();
     let mut apps = plan(cfg, prefs, me, true, None)?;
-    let calls = crate::offload::apps_in_call();
+    // fresh, never the 5 s cache (review 2026-12-12): this list spares apps from a kill, and the
+    // sweep runs once a minute off the UI thread, so the extra registry read is cheap.
+    let calls = crate::offload::apps_in_call_now();
     let mut spared: Vec<String> = Vec::new();
     apps.retain(|a| {
         if a.game {
